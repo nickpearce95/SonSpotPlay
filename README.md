@@ -59,7 +59,9 @@ much smaller implementation.
 - A **Spotify developer API key** for Soloist. See Spotify's Soloist documentation
   for how to create one. Treat it like a password.
 - A Linux box on the same LAN as the speakers, wired if possible.
-- A DHCP reservation on the router for the box and for at least one speaker.
+- A DHCP reservation on the router for the box. The speakers are found with a
+  network search; if the router blocks that, reserve one speaker's address too
+  and put it in the config (see [Configuration](#configuration)).
 
 ## Install (Debian 13)
 
@@ -79,7 +81,8 @@ much smaller implementation.
    ```
 
    Only pass `--accept-soloist-terms` once you have read Spotify's Soloist terms.
-4. Set the room and a speaker IP:
+4. Set the room name (and, only if the speaker search doesn't work on your
+   router, a speaker IP):
 
    ```bash
    sudo nano /etc/sonspotplay/sonspotplay.toml
@@ -98,7 +101,14 @@ much smaller implementation.
    ```
 
 7. Open Spotify, pick **Kitchen (bridge)** from the device list, and press play.
-   Check `http://<box-ip>:8097/` for the status page.
+   Open `http://<box-ip>:8097/` on a phone or laptop for the player page.
+
+The player page shows what's playing, with play/pause, skip and volume, plus the
+bridge's health: Spotify connection, speaker, stream, days left on the Spotify
+client and the last problem. The controls work only while Spotify has picked the
+bridge. Volume appears only in `sync` mode, because in `fixed` mode it's set in
+the Sonos app. Anyone on the home network can use the page, just as anyone there
+can use the Sonos app.
 
 Re-running `install.sh` after a `git pull` upgrades the code and units, and keeps
 your config, key and consent.
@@ -108,7 +118,8 @@ your config, key and consent.
 - **Packages**: `python3-aiohttp`, `pulseaudio`, `lame` and `binutils`. No pip and
   no containers.
 - **Service user** `sonspotplay`. All services are sandboxed and memory-capped.
-- **Logs in RAM** (journald volatile, 32 MB), zram swap, and the hardware watchdog
+- **Logs in RAM** (journald volatile, 32 MB), except the bridge's own small log in
+  `/var/log/sonspotplay`. Also zram swap, and the hardware watchdog
   (reboots if the system hangs).
 - **Unattended security updates**, rebooting at 04:30 only when needed.
 - **On a Wyse**: blacklists `dw_dmac` (it hangs reboots) and keeps GRUB on the
@@ -131,6 +142,8 @@ your config, key and consent.
 ```
 sonspotplay-switch status                   # what's running
 journalctl -u sonspotplay -u soloist -f     # live logs
+curl -s localhost:8097/diagnostics.txt      # settings, speakers, recent events
+sudo sonspotplay-report                     # everything in one file to copy off
 curl -s localhost:8097/status.json          # bridge state as JSON
 sudo soloist-update status                  # Soloist version / days left
 sudo soloist-update force                   # fetch the latest build now
@@ -158,10 +171,56 @@ The settings you might change:
 |---|---|
 | `bridge.device_name` | Name in Spotify's device list |
 | `sonos.room` | Sonos room name (stereo pairs and groups are handled) |
-| `sonos.seed_hosts` | Any speaker IP(s), used to discover the room |
+| `sonos.seed_hosts` | Optional speaker IP(s), for routers that block the speaker search |
 | `sonos.volume_mode` | `sync` (slider controls the Sonos volume) or `fixed` |
 | `sonos.max_volume` | Sonos volume that Spotify 100% maps to |
 | `audio.bitrate_kbps` | MP3 bitrate (320 default) |
+| `bridge.log_level` | `INFO`, or `DEBUG` to add every speaker call and Soloist event to the journal |
+| `bridge.log_file` | Log kept across reboots (`/var/log/sonspotplay/bridge.log`); `""` turns it off |
+
+### Finding the speakers
+
+With `seed_hosts` empty, the bridge searches the network for Sonos speakers
+(SSDP, the standard UPnP search), asks one of them for the house
+layout and finds the room in it. It remembers every speaker it saw, so one
+changing address doesn't lose the room. If none answer, it searches again, at
+most once a minute.
+
+Some mesh routers don't pass that search between access points. If the log says
+`Speaker search found nothing`, give the speaker a reserved address on the
+router and list it in `seed_hosts`. One is enough; two or three is safer.
+
+## Troubleshooting
+
+The bridge logs to three places:
+
+- **The journal** (`journalctl -u sonspotplay -u soloist`): everything, but held
+  in RAM, so it's lost at a reboot or power cut.
+- **`/var/log/sonspotplay/bridge.log`**: the same events from `INFO` up, kept
+  across reboots, rotated at 1 MB (five files at most).
+- **`http://<box-ip>:8097/diagnostics.txt`**, linked from the player page:
+  settings, status, every speaker with its firmware version, and the last 400
+  events. Someone at the house can open it and send it on.
+
+For a full picture, run `sudo sonspotplay-report` on the box. It writes one file
+with all of the above, the Soloist and system logs, kernel warnings (network
+link drops), and whether each speaker answers from the box. The Soloist API key
+is redacted if it appears anywhere.
+
+What to look for:
+
+| Problem | Log lines |
+|---|---|
+| Room silent when grouped | `Kitchen is grouped: …` lists the rooms with the leader first and each one's firmware. `Speaker … connected to stream` says which speaker fetched the stream. Only the group leader fetches it, and passes it on to the others. |
+| Spotify drops the bridge | `Soloist connection closed after …`, `Soloist sign-in: NOT signed in`, `Spotify device change`, `Stopping: Spotify picked another device` |
+| Wi-Fi trouble | `Slow reply: … took 3.1s`, `Speakers answering again after N failed call(s)`, `restarted or reconnected (boot count …)`, `Sonos lists vanished speakers`, `Speaker … fell behind` |
+| Speaker moved address | `Speaker … changed IP`, `Speaker search found …` |
+| Someone took over the speaker | `Speaker state …, on another source (…)` and `switched to another source; releasing Spotify` |
+| Music stops on its own | `no audio from Soloist`, `Encoder: …`, `speaker stopped unexpectedly; restarting stream`, `too many restarts` |
+| Page controls do nothing | `Page control next from …: refused (Spotify hasn't picked the bridge)`, `Blocked /api/control/…` |
+
+While playing, the bridge also logs one `Streaming …` line every 5 minutes:
+who's listening, how much they've fetched, and when audio last arrived.
 
 ## Limits
 
@@ -195,3 +254,13 @@ The tests cover:
   a Play:1.
 
 The audio tests need `lame` installed.
+
+To work on the player page without the box, run the preview. It serves the real
+page from a fake bridge with sample tracks:
+
+```bash
+.venv/bin/python dev/ui_preview.py        # http://127.0.0.1:8099/
+```
+
+Switch states with `/dev/scenario/<name>`: `playing`, `idle`, `offline-spotify`
+or `trouble`.

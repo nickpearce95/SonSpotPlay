@@ -16,13 +16,16 @@ class BridgeConfig:
     # LAN address the speakers use to reach this box; empty = auto-detect
     advertise_host: str = ""
     log_level: str = "INFO"
+    # survives reboots (the journal on the box is RAM only); empty = journal only
+    log_file: str = "/var/log/sonspotplay/bridge.log"
 
 
 @dataclass
 class SonosConfig:
     # room (zone) name as shown in the Sonos app
     room: str = "Kitchen"
-    # speakers to ask for the topology; any reachable speaker works
+    # optional speaker IPs to ask for the topology (any speaker works); empty =
+    # find the speakers with a network search
     seed_hosts: list[str] = field(default_factory=list)
     # "sync": Spotify slider drives the Sonos group volume (with gain compensation)
     # "fixed": Soloist pinned at 100%, loudness set only from Sonos
@@ -80,8 +83,8 @@ def load_config(path: Path | None = None) -> Config:
         raise ValueError("sonos.volume_mode must be 'sync' or 'fixed'")
     if cfg.audio.encoder not in ("lame", "ffmpeg"):
         raise ValueError("audio.encoder must be 'lame' or 'ffmpeg'")
-    if not cfg.sonos.seed_hosts:
-        raise ValueError("sonos.seed_hosts must list at least one speaker IP")
+    if not all(isinstance(h, str) and h for h in cfg.sonos.seed_hosts):
+        raise ValueError("sonos.seed_hosts must be a list of speaker IPs")
     if not 1 <= cfg.sonos.max_volume <= 100:
         raise ValueError("sonos.max_volume must be 1..100")
     return cfg

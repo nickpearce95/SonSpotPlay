@@ -52,7 +52,7 @@ cp -R "$REPO/sonspotplay" /opt/sonspotplay/
 find /opt/sonspotplay -name '__pycache__' -prune -exec rm -rf {} +
 chmod -R a+rX,go-w /opt/sonspotplay
 for tool in soloist-update soloist-run sonspotplay-health sonspotplay-switch \
-            spotconnect-install sonspotplay-set-api-key; do
+            spotconnect-install sonspotplay-set-api-key sonspotplay-report; do
     install -m 0755 "$REPO/tools/$tool" /usr/local/bin/$tool
 done
 
@@ -148,7 +148,7 @@ step "Enable services"
 systemctl enable sonspotplay-pulse.service soloist.service sonspotplay.service \
     soloist-update.timer sonspotplay-health.timer >/dev/null
 if [ "$NEED_CONFIG" -eq 1 ]; then
-    echo "Edit /etc/sonspotplay/sonspotplay.toml (room name, speaker IP), then:"
+    echo "Edit /etc/sonspotplay/sonspotplay.toml (room name), then:"
     echo "  sudo systemctl restart sonspotplay-pulse soloist sonspotplay"
 else
     systemctl restart sonspotplay-pulse.service soloist.service sonspotplay.service

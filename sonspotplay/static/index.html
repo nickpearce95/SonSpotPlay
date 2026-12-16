@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<meta name="color-scheme" content="dark">
+<title>SonSpotPlay</title>
+<link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;500;600;700;800&display=swap">
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<svg width="0" height="0" class="sprite" aria-hidden="true">
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5.2v13.6a1 1 0 0 0 1.5.86l11-6.8a1 1 0 0 0 0-1.72l-11-6.8A1 1 0 0 0 8 5.2Z" fill="currentColor"/></symbol>
+  <symbol id="i-pause" viewBox="0 0 24 24"><rect x="6" y="4.5" width="4.2" height="15" rx="1.2" fill="currentColor"/><rect x="13.8" y="4.5" width="4.2" height="15" rx="1.2" fill="currentColor"/></symbol>
+  <symbol id="i-next" viewBox="0 0 24 24"><path d="M5 6.2v11.6a1 1 0 0 0 1.55.83l8.4-5.8a1 1 0 0 0 0-1.66l-8.4-5.8A1 1 0 0 0 5 6.2Z" fill="currentColor"/><rect x="16.6" y="5" width="2.6" height="14" rx="1.1" fill="currentColor"/></symbol>
+  <symbol id="i-prev" viewBox="0 0 24 24"><path d="M19 6.2v11.6a1 1 0 0 1-1.55.83l-8.4-5.8a1 1 0 0 1 0-1.66l8.4-5.8A1 1 0 0 1 19 6.2Z" fill="currentColor"/><rect x="4.8" y="5" width="2.6" height="14" rx="1.1" fill="currentColor"/></symbol>
+  <symbol id="i-speaker" viewBox="0 0 24 24"><rect x="6" y="2.5" width="12" height="19" rx="3" fill="none" stroke="currentColor" stroke-width="1.6"/><circle cx="12" cy="14" r="3.4" fill="none" stroke="currentColor" stroke-width="1.6"/><circle cx="12" cy="6.6" r="1" fill="currentColor"/></symbol>
+  <symbol id="i-vol-low" viewBox="0 0 24 24"><path d="M4 9.5h3.2L12 5.6v12.8l-4.8-3.9H4z" fill="currentColor"/></symbol>
+  <symbol id="i-vol-high" viewBox="0 0 24 24"><path d="M3 9.5h3.2L11 5.6v12.8l-4.8-3.9H3z" fill="currentColor"/><path d="M14.5 9a4.2 4.2 0 0 1 0 6M17.2 6.4a8 8 0 0 1 0 11.2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></symbol>
+</svg>
+
+<a class="skip" href="#player">Skip to the player</a>
+
+<div class="offline" id="offline" role="status" hidden>
+  Can't reach the bridge. Retrying automatically.
+</div>
+
+<div class="app">
+  <header class="top">
+    <span class="brand">SonSpotPlay</span>
+    <span class="device" id="device"></span>
+  </header>
+
+  <main class="layout">
+    <section class="player" id="player" aria-labelledby="track-title" data-state="loading">
+      <div class="glow" aria-hidden="true"></div>
+
+      <div class="art">
+        <img id="art-img" alt="" hidden>
+        <svg class="art-empty" aria-hidden="true"><use href="#i-speaker"/></svg>
+      </div>
+
+      <p class="room" id="room">
+        <svg aria-hidden="true"><use href="#i-speaker"/></svg>
+        <span id="room-text">Connecting to the bridge</span>
+      </p>
+
+      <h1 class="title" id="track-title">&nbsp;</h1>
+      <p class="artist" id="track-artist"></p>
+      <p class="album" id="track-album"></p>
+
+      <p class="hint" id="hint" hidden></p>
+
+      <div class="transport" id="transport">
+        <button class="ctl" id="btn-prev" type="button" aria-label="Previous track">
+          <svg aria-hidden="true"><use href="#i-prev"/></svg>
+        </button>
+        <button class="ctl ctl-main" id="btn-play" type="button" aria-label="Play">
+          <svg aria-hidden="true"><use href="#i-play" id="play-icon"/></svg>
+        </button>
+        <button class="ctl" id="btn-next" type="button" aria-label="Next track">
+          <svg aria-hidden="true"><use href="#i-next"/></svg>
+        </button>
+      </div>
+
+      <div class="volume" id="volume-row">
+        <svg aria-hidden="true"><use href="#i-vol-low"/></svg>
+        <input type="range" id="volume" min="0" max="100" step="1" value="0" aria-label="Volume">
+        <svg aria-hidden="true"><use href="#i-vol-high"/></svg>
+        <output id="volume-out" for="volume">0</output>
+      </div>
+      <p class="volume-note" id="volume-note" hidden>Set the volume in the Sonos app.</p>
+
+      <p class="feedback" id="feedback" role="status" aria-live="polite"></p>
+    </section>
+
+    <section class="health" aria-labelledby="health-title">
+      <h2 id="health-title">Bridge</h2>
+      <dl class="rows" id="rows"></dl>
+      <p class="diag">
+        Something not working? <a href="/diagnostics.txt" target="_blank" rel="noopener">Open the diagnostics report</a>
+        and send it to whoever looks after this bridge.
+      </p>
+    </section>
+  </main>
+</div>
+
+<script src="/static/app.js" defer></script>
+</body>
+</html>

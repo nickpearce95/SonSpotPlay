@@ -4,7 +4,7 @@ import pytest
 
 from sonspotplay.bridge import GRACE_AFTER_COMMAND, Bridge
 from sonspotplay.config import Config
-from sonspotplay.soloist import SoloistEvent
+from sonspotplay.soloist import SoloistEvent, TrackInfo
 from sonspotplay.sonos import Coordinator, SonosError
 
 
@@ -19,6 +19,9 @@ class FakeSoloist:
         return True
 
     async def pause(self): return await self._rec("pause")
+    async def resume(self): return await self._rec("resume")
+    async def skip_next(self): return await self._rec("skip_next")
+    async def skip_prev(self): return await self._rec("skip_prev")
     async def deactivate(self): return await self._rec("deactivate")
     async def set_volume(self, v): return await self._rec("set_volume", v)
     async def get_state(self): return await self._rec("get_state")
@@ -271,3 +274,65 @@ def test_track_title_flows_to_stream_and_status(run):
         status = bridge.status_dict()
         assert status["track"] == "Band - Song" and status["coordinator"] == "10.0.0.2"
     run(go())
+
+
+def test_web_controls_only_while_spotify_has_picked_the_bridge(run):
+    async def go():
+        bridge, soloist, *_ = make()
+        assert await bridge.control("pause") is False  # nobody has picked the bridge yet
+        assert await bridge.set_volume_from_web(50) is False
+        assert soloist.calls == []
+
+        await bridge.on_soloist_event(ev("playback_state", status="playing", is_active=True))
+        soloist.calls.clear()
+        for action in ("play", "pause", "next", "previous"):
+            assert await bridge.control(action) is True
+        assert await bridge.set_volume_from_web(150) is True  # clamped
+        assert soloist.calls == [("resume",), ("pause",), ("skip_next",), ("skip_prev",), ("set_volume", 100)]
+
+        soloist.connected = False
+        assert await bridge.control("play") is False
+    run(go())
+
+
+def test_web_volume_refused_in_fixed_mode(run):
+    async def go():
+        bridge, soloist, *_ = make(volume_mode="fixed")
+        await bridge.on_soloist_event(ev("playback_state", status="playing", is_active=True))
+        soloist.calls.clear()
+        assert await bridge.set_volume_from_web(30) is False
+        assert soloist.calls == []
+    run(go())
+
+
+def test_status_carries_track_details_for_the_page():
+    bridge, *_ = make()
+    bridge.track = TrackInfo(uri="spotify:track:1", title="Song", artist="Band", album="LP",
+                             image_url="https://i.example/a.jpg", duration_s=200.0)
+    status = bridge.status_dict()
+    assert status["track_info"]["title"] == "Song"
+    assert status["track_info"]["image_url"] == "https://i.example/a.jpg"
+    assert status["track"] == "Band - Song" and status["bitrate_kbps"] == 320
+
+
+def test_start_speaker_state_and_stop_reasons_are_logged(run, caplog):
+    import logging
+
+    async def go():
+        bridge, _, sonos, clock, _ = make()
+        await bridge.on_soloist_event(ev("playback_state", status="playing", is_active=True))
+        await bridge.poll_once()
+        await bridge.poll_once()  # same state: logged once
+        stream = bridge.stream
+        stream.listeners = {type("L", (), {"remote": "10.0.0.21", "sent_bytes": 2_500_000,
+                                          "connected_at": 0.0})()}
+        bridge.log_stats()
+        await bridge.on_soloist_event(ev("device_changed", is_active=False))
+
+    with caplog.at_level(logging.INFO, logger="sonspotplay.bridge"):
+        run(go())
+    text = caplog.text
+    assert "Starting stream 1" in text
+    assert text.count("Speaker state PLAYING, playing our stream") == 1
+    assert "Streaming 1: listeners 10.0.0.21 2.5 MB" in text
+    assert "Stopping: Spotify picked another device" in text

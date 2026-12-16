@@ -84,3 +84,14 @@ def test_health_check_rules(monkeypatch, tmp_path):
                 soloist_build={"installed": True, "days_left": 5})
     problems = " | ".join(hc.check(sick))
     assert "soloist" in problems and "expires in 5" in problems and "Sonos" in problems
+
+
+def test_report_script_is_valid_shell():
+    import shutil
+    import subprocess
+
+    script = Path(__file__).parent.parent / "tools" / "sonspotplay-report"
+    if shutil.which("sh") is None:
+        pytest.skip("no sh")
+    assert subprocess.run(["sh", "-n", str(script)], check=False).returncode == 0
+    assert "REDACTED" in script.read_text()

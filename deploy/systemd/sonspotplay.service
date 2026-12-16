@@ -20,6 +20,9 @@ ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 ReadWritePaths=/run/sonspotplay
+# /var/log/sonspotplay for bridge.log, owned by the service user
+LogsDirectory=sonspotplay
+LogsDirectoryMode=0750
 ReadOnlyPaths=/var/lib/sonspotplay
 
 [Install]

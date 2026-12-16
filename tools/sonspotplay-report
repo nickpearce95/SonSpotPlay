@@ -1,0 +1,96 @@
+#!/bin/sh
+# Collect everything needed to troubleshoot into one file to copy off the box.
+#   sudo sonspotplay-report              # last 24 hours
+#   sudo sonspotplay-report --hours 72
+# Writes /tmp/sonspotplay-report-<date>.txt (readable by root only) and prints its path.
+# Includes: service logs, the bridge's own diagnostics and log file, which speakers
+# answer from this box, and system/network basics. The Soloist API key is redacted
+# if it appears anywhere.
+set -u
+
+HOURS=24
+if [ "${1:-}" = "--hours" ]; then
+    HOURS="${2:-24}"
+    case "$HOURS" in ''|*[!0-9]*) echo "usage: $0 [--hours N]" >&2; exit 2 ;; esac
+fi
+if [ "$(id -u)" -ne 0 ]; then
+    echo "Run with sudo (the service logs need root)." >&2
+    exit 1
+fi
+
+STAMP=$(date +%Y%m%d-%H%M)
+OUT="/tmp/sonspotplay-report-$STAMP.txt"
+TMP="$OUT.partial"
+KEY_FILE=/etc/sonspotplay/soloist-api-key
+BRIDGE=http://127.0.0.1:8097
+umask 077
+
+section() { printf '\n===== %s\n' "$1"; }
+run() { section "$*"; "$@" 2>&1 || true; }
+
+{
+    echo "SonSpotPlay report from $(hostname), $(date -R), covering the last ${HOURS}h"
+
+    section "uptime and boot"
+    uptime; echo "booted: $(uptime -s 2>/dev/null)"
+    run free -m
+    run df -h / /run /var/log
+    section "os"
+    . /etc/os-release 2>/dev/null && echo "$PRETTY_NAME"; uname -r
+
+    run sonspotplay-switch status
+    run systemctl --no-pager --failed
+    run soloist-update status
+
+    section "bridge diagnostics ($BRIDGE/diagnostics.txt)"
+    DIAG=$(curl -fsS --max-time 5 "$BRIDGE/diagnostics.txt" 2>&1) || DIAG="bridge not answering: $DIAG"
+    printf '%s\n' "$DIAG"
+
+    section "speakers answering from this box (port 1400)"
+    IPS=$(printf '%s\n' "$DIAG" | sed -n '/^== Sonos speakers/,/^$/p' \
+        | grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}' | sort -u)
+    if [ -z "$IPS" ]; then
+        echo "no speaker IPs known yet"
+    fi
+    for ip in $IPS; do
+        printf '%-16s ' "$ip"
+        curl -s -o /dev/null --max-time 4 \
+            -w 'HTTP %{http_code} in %{time_total}s\n' \
+            "http://$ip:1400/xml/device_description.xml" || echo "no answer"
+    done
+
+    run ip -brief address
+    run ip route
+    section "multicast routes (speaker search)"
+    ip -4 route get 239.255.255.250 2>&1 || true
+
+    section "service logs (journal, RAM only: lost at reboot)"
+    journalctl --no-pager -o short-iso --since="-${HOURS}h" \
+        -u sonspotplay -u soloist -u sonspotplay-pulse -u spotupnp \
+        -u sonspotplay-health -u soloist-update 2>&1 | tail -n 20000
+
+    section "kernel warnings (network link drops, USB, memory)"
+    journalctl --no-pager -o short-iso -k -p warning --since="-${HOURS}h" 2>&1 | tail -n 500
+
+    section "bridge.log (kept across reboots)"
+    for f in /var/log/sonspotplay/bridge.log.1 /var/log/sonspotplay/bridge.log; do
+        [ -f "$f" ] && tail -n 5000 "$f"
+    done
+} > "$TMP" 2>&1
+
+# Redact the API key without putting it on a command line (where /proc would show it)
+if [ -s "$KEY_FILE" ]; then
+    python3 - "$KEY_FILE" "$TMP" <<'PY'
+import sys
+key = open(sys.argv[1], encoding="utf-8").read().strip()
+path = sys.argv[2]
+text = open(path, encoding="utf-8", errors="replace").read()
+if key and len(key) >= 8:
+    text = text.replace(key, "[REDACTED API KEY]")
+open(path, "w", encoding="utf-8").write(text)
+PY
+fi
+
+mv "$TMP" "$OUT"
+echo "Report written to $OUT ($(wc -c < "$OUT") bytes)"
+echo "Copy it off with:  scp sonspotplay:$OUT ."

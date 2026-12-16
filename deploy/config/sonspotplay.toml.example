@@ -7,15 +7,19 @@ device_name = "Kitchen (bridge)"
 http_port = 8097
 # LAN address the speakers use to fetch the stream; leave empty to auto-detect
 advertise_host = ""
+# "DEBUG" adds every speaker call and Soloist event to the journal (not the file)
 log_level = "INFO"
+# Kept across reboots (the journal is in RAM only); "" turns it off
+log_file = "/var/log/sonspotplay/bridge.log"
 
 [sonos]
 # Room name exactly as in the Sonos app
 room = "Kitchen"
-# One or more speaker IPs to ask for the room layout (any speaker in the house
-# works; give it a DHCP reservation on the router). The room's group coordinator
-# is found automatically, so stereo pairs and regrouping are handled.
-seed_hosts = ["192.168.1.50"]
+# Speakers are found automatically with a network search, and the room's group
+# coordinator is worked out from them, so stereo pairs and regrouping are handled.
+# Some mesh routers block that search between access points: if the log says
+# "no speakers found", list one or more speaker IPs here, e.g. ["192.168.1.50"].
+seed_hosts = []
 # "sync": the Spotify volume slider drives the Sonos volume and vice versa
 # "fixed": Spotify always outputs full volume; set loudness in the Sonos app
 volume_mode = "sync"

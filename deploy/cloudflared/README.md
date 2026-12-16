@@ -37,6 +37,8 @@ The status page is at `https://sonspotplay.<your-domain>/` (and `/status.json`).
 ```
 sonspotplay-switch status             # which engine is running
 journalctl -u sonspotplay -u soloist -n 200 --no-pager
+sudo sonspotplay-report               # one file with all logs; then scp it off
+curl -s localhost:8097/diagnostics.txt
 curl -s localhost:8097/status.json | python3 -m json.tool
 sudo soloist-update status            # build version and days left
 sudo soloist-update force|rollback    # new build / previous build

@@ -1,0 +1,340 @@
+/* SonSpotPlay player page. Black ground, white type, colour only from the album art
+   (blurred behind the player) and from warnings. One family: Figtree. */
+
+:root {
+  --bg: #000000;
+  --surface: #151515;
+  --raised: #242424;
+  --line: #2a2a2a;
+  --ink: #ffffff;
+  --muted: #a8a8a8;
+  --warn: #f5b544;
+  --bad: #ff6b5e;
+
+  --font: "Figtree", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --t-small: 0.8125rem;  /* 13 */
+  --t-body: 0.9375rem;   /* 15 */
+  --t-lead: 1.0625rem;   /* 17 */
+  --t-h2: 1.375rem;      /* 22 */
+  --t-title: clamp(1.625rem, 1.2rem + 1.6vw, 2.25rem); /* 26 → 36 */
+
+  --r-art: 10px;
+  --r-panel: 16px;
+  --pad: clamp(16px, 4vw, 32px);
+  --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+
+html { background: var(--bg); color: var(--ink); -webkit-text-size-adjust: 100%; }
+
+body {
+  margin: 0;
+  min-height: 100dvh;
+  font: 400 var(--t-body)/1.5 var(--font);
+  font-feature-settings: "tnum" 1;
+  -webkit-font-smoothing: antialiased;
+}
+
+.sprite { position: absolute; }
+
+.skip {
+  position: absolute;
+  left: 12px;
+  top: -60px;
+  z-index: 10;
+  padding: 10px 16px;
+  border-radius: 999px;
+  background: var(--ink);
+  color: var(--bg);
+  font-weight: 600;
+  text-decoration: none;
+}
+.skip:focus { top: 12px; }
+
+:focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; }
+
+/* ---------------------------------------------------------------- frame */
+
+.app {
+  max-width: 1120px;
+  margin: 0 auto;
+  padding: max(env(safe-area-inset-top), 8px) var(--pad) calc(env(safe-area-inset-bottom) + 40px);
+}
+
+.top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-height: 64px;
+}
+
+.brand { font-weight: 800; font-size: var(--t-lead); letter-spacing: -0.01em; }
+.device { color: var(--muted); font-size: var(--t-small); text-align: right; }
+
+.offline {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  padding: 12px var(--pad);
+  background: var(--warn);
+  color: #000;
+  font-weight: 600;
+  text-align: center;
+}
+
+.layout { display: grid; gap: 40px; }
+
+@media (min-width: 900px) {
+  .layout {
+    grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+    gap: 56px;
+    align-items: start;
+  }
+  .player { position: sticky; top: 16px; }
+}
+
+/* --------------------------------------------------------------- player */
+
+.player {
+  position: relative;
+  isolation: isolate;
+  padding: clamp(20px, 4vw, 36px);
+  border-radius: var(--r-panel);
+  background: var(--surface);
+  overflow: clip; /* not hidden: a hidden box scrolls itself when a button inside takes focus */
+}
+
+/* the album art, blurred, is the only colour on the page */
+.glow {
+  position: absolute;
+  inset: -20%;
+  z-index: -1;
+  background-image: var(--art, none);
+  background-size: cover;
+  background-position: center;
+  filter: blur(70px) saturate(1.5);
+  opacity: 0;
+  transition: opacity 600ms var(--ease);
+}
+.glow::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(180deg, rgb(0 0 0 / 0.15) 0%, rgb(0 0 0 / 0.55) 55%, rgb(0 0 0 / 0.75) 100%);
+}
+.player.has-art .glow { opacity: 0.85; }
+
+.art {
+  position: relative;
+  aspect-ratio: 1;
+  width: min(100%, 440px, 46dvh);
+  border-radius: var(--r-art);
+  background: var(--raised);
+  box-shadow: 0 24px 60px -20px rgb(0 0 0 / 0.8);
+  overflow: hidden;
+}
+.art img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  animation: art-in 450ms var(--ease);
+}
+.art-empty {
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  width: 30%;
+  height: 30%;
+  color: #5c5c5c;
+}
+.player.has-art .art-empty { display: none; }
+
+@keyframes art-in { from { opacity: 0; transform: scale(0.985); } }
+
+.room {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 28px 0 6px;
+  font-size: var(--t-small);
+  font-weight: 600;
+  color: var(--muted);
+}
+.room svg { width: 16px; height: 16px; flex: none; }
+.player[data-state="playing"] .room { color: var(--ink); }
+
+.title {
+  margin: 0;
+  font-size: var(--t-title);
+  font-weight: 800;
+  line-height: 1.1;
+  letter-spacing: -0.02em;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
+}
+
+.artist, .album { margin: 6px 0 0; overflow-wrap: anywhere; }
+.artist { font-size: var(--t-lead); font-weight: 600; }
+.album { color: var(--muted); }
+
+.hint { max-width: 36ch; margin: 10px 0 0; color: var(--muted); font-size: var(--t-lead); }
+
+/* --------------------------------------------------------------- controls */
+
+.transport {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  margin-top: 28px;
+}
+
+.ctl {
+  display: grid;
+  place-items: center;
+  width: 52px;
+  height: 52px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--ink);
+  cursor: pointer;
+  transition: background-color 160ms var(--ease), transform 120ms var(--ease), opacity 160ms;
+}
+.ctl svg { width: 26px; height: 26px; }
+.ctl:hover { background: rgb(255 255 255 / 0.1); }
+.ctl:active { transform: scale(0.94); }
+
+.ctl-main { width: 68px; height: 68px; background: var(--ink); color: var(--bg); }
+.ctl-main svg { width: 30px; height: 30px; }
+.ctl-main:hover { background: #e6e6e6; }
+
+.ctl:disabled { opacity: 0.35; cursor: default; }
+.ctl:disabled:hover { background: transparent; }
+.ctl-main:disabled:hover { background: var(--ink); }
+.ctl:disabled:active { transform: none; }
+
+.volume {
+  display: grid;
+  grid-template-columns: 22px minmax(0, 1fr) 22px 3ch;
+  align-items: center;
+  gap: 12px;
+  margin-top: 26px;
+  max-width: 440px;
+  color: var(--muted);
+}
+.volume svg { width: 22px; height: 22px; }
+.volume output { color: var(--ink); font-weight: 600; text-align: right; }
+.volume.is-disabled { opacity: 0.4; }
+
+.volume-note { margin: 26px 0 0; color: var(--muted); }
+
+input[type="range"] {
+  --fill: 0%;
+  width: 100%;
+  height: 44px;
+  margin: 0;
+  background: transparent;
+  cursor: pointer;
+  -webkit-appearance: none;
+  appearance: none;
+}
+input[type="range"]:disabled { cursor: default; }
+input[type="range"]::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: 3px;
+  background: linear-gradient(90deg, var(--ink) var(--fill), rgb(255 255 255 / 0.22) var(--fill));
+}
+input[type="range"]::-moz-range-track { height: 6px; border-radius: 3px; background: rgb(255 255 255 / 0.22); }
+input[type="range"]::-moz-range-progress { height: 6px; border-radius: 3px; background: var(--ink); }
+input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 18px;
+  height: 18px;
+  margin-top: -6px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--ink);
+  box-shadow: 0 2px 8px rgb(0 0 0 / 0.5);
+  transition: transform 120ms var(--ease);
+}
+input[type="range"]::-moz-range-thumb {
+  width: 18px;
+  height: 18px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--ink);
+}
+input[type="range"]:active::-webkit-slider-thumb { transform: scale(1.2); }
+input[type="range"]:focus-visible { outline-offset: 0; border-radius: 4px; }
+
+.feedback { min-height: 1.5em; margin: 14px 0 0; color: var(--warn); font-size: var(--t-small); }
+.feedback:empty { display: none; }
+
+/* --------------------------------------------------------------- health */
+
+.health h2 { margin: 6px 0 14px; font-size: var(--t-h2); font-weight: 700; letter-spacing: -0.01em; }
+
+.rows {
+  margin: 0;
+  border-radius: var(--r-panel);
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.row {
+  display: grid;
+  grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr);
+  gap: 16px;
+  align-items: baseline;
+  padding: 15px 18px;
+}
+.row + .row { border-top: 1px solid var(--line); }
+.row dt { color: var(--muted); }
+.row dd { margin: 0; text-align: right; font-weight: 600; overflow-wrap: anywhere; }
+.row dd small { display: block; margin-top: 2px; color: var(--muted); font-size: var(--t-small); font-weight: 400; }
+.diag { margin: 14px 4px 0; color: var(--muted); font-size: var(--t-small); line-height: 1.5; }
+.diag a {
+  display: inline-block;
+  padding: 12px 0;  /* 44px tall target without changing the line */
+  margin: -12px 0;
+  color: var(--ink);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.row[data-tone="warn"] dd { color: var(--warn); }
+.row[data-tone="bad"] dd { color: var(--bad); }
+.row[data-tone] dd::before {
+  content: "";
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 8px;
+  border-radius: 50%;
+  background: currentColor;
+  vertical-align: 1px;
+}
+
+/* nothing to control until Spotify picks the bridge */
+.player[data-state="idle"] .transport,
+.player[data-state="idle"] .volume,
+.player[data-state="idle"] .volume-note { display: none; }
+
+/* skeleton before the first answer */
+.player[data-state="loading"] .title,
+.player[data-state="loading"] .transport,
+.player[data-state="loading"] .volume { visibility: hidden; }
+
+body.is-offline .layout { opacity: 0.45; transition: opacity 300ms; }
+
+@media (max-width: 420px) {
+  .transport { justify-content: space-between; max-width: 320px; }
+  .row { grid-template-columns: auto minmax(0, 1fr); padding: 14px 16px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+}

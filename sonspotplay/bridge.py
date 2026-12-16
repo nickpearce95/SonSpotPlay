@@ -21,10 +21,12 @@ import asyncio
 import logging
 import time
 from collections import deque
+from dataclasses import asdict
 from collections.abc import Awaitable, Callable
 from typing import Any, Protocol
 
 from .config import Config
+from .logs import duration
 from .pulse import compensation_percent
 from .soloist import SoloistEvent, TrackInfo
 from .sonos import SonosError
@@ -37,12 +39,18 @@ VOLUME_GRACE = 2.5  # seconds to ignore speaker volume read-back after we set it
 MAX_RESTARTS = 3
 RESTART_WINDOW = 120.0
 TOPOLOGY_REFRESH = 300.0
+# while playing, re-read the group often enough to log regrouping as it happens
+STREAMING_TOPOLOGY_REFRESH = 30.0
+STATS_INTERVAL = 300.0  # one "still streaming" line every 5 minutes
 
 
 class SoloistLike(Protocol):
     connected: bool
 
     async def pause(self) -> bool: ...
+    async def resume(self) -> bool: ...
+    async def skip_next(self) -> bool: ...
+    async def skip_prev(self) -> bool: ...
     async def deactivate(self) -> bool: ...
     async def set_volume(self, volume: int) -> bool: ...
     async def get_state(self) -> bool: ...
@@ -96,6 +104,8 @@ class Bridge:
         self._start_failures = 0
         self._retry_task: asyncio.Task | None = None
         self._compensation: float | None = None
+        self.play_requested_at: float | None = None
+        self._last_transport: tuple[str, bool] | None = None
 
     # ------------------------------------------------------------------ helpers
     @property
@@ -156,6 +166,7 @@ class Bridge:
             self.stream.title = track.display()
 
     async def _on_spotify_volume(self, volume: int) -> None:
+        LOG.debug("Spotify volume %s -> %s", self.volume, volume)
         self.volume = volume
         if self.cfg.sonos.volume_mode == "fixed":
             if volume != 100:
@@ -189,10 +200,18 @@ class Bridge:
             if want and not self.streaming:
                 await self._start_stream()
             elif not want and self.streaming:
+                LOG.info(
+                    "Stopping: Spotify %s, status %s",
+                    "still picked" if self.active else "picked another device", self.status,
+                )
                 await self._stop_stream(stop_speaker=True)
 
     async def _start_stream(self) -> None:
         self.generation += 1
+        LOG.info(
+            "Starting stream %d for %s (Spotify status %s)",
+            self.generation, self.track.display() or "unknown track", self.status,
+        )
         stream = self.stream_factory()
         stream.title = self.track.display()
         try:
@@ -205,6 +224,7 @@ class Bridge:
         try:
             if self.cfg.sonos.volume_mode == "sync":
                 await self._adopt_speaker_volume()
+            self.play_requested_at = time.monotonic()
             await self.sonos.play_stream(self.stream_url(), self.cfg.bridge.device_name)
         except SonosError as err:
             self._error(f"speaker refused stream: {err}")
@@ -214,6 +234,7 @@ class Bridge:
             return
         self._grace_until = self.clock() + GRACE_AFTER_COMMAND
         self._start_failures = 0
+        self._last_transport = None
         LOG.info("Playing on %s via %s", self.cfg.sonos.room, self.stream_url())
 
     async def _adopt_speaker_volume(self) -> None:
@@ -222,6 +243,7 @@ class Bridge:
         self._sonos_volume = sonos_volume
         self._volume_grace_until = self.clock() + VOLUME_GRACE
         spotify = self._to_spotify(sonos_volume)
+        LOG.info("Speaker volume is %d; Spotify slider set to %d", sonos_volume, spotify)
         if self.volume != spotify:
             await self.soloist.set_volume(spotify)
             # compensation follows when Soloist confirms with volume_changed
@@ -245,6 +267,8 @@ class Bridge:
             await self.soloist.pause()
             return
         delay = 3.0 * self._start_failures
+        LOG.info("Retrying the stream in %.0fs (attempt %d of %d)",
+                 delay, self._start_failures, MAX_RESTARTS)
         if self._retry_task is None or self._retry_task.done():
             self._retry_task = asyncio.create_task(self._retry_after(delay))
 
@@ -265,6 +289,12 @@ class Bridge:
                 self._error(f"poll failed: {err}")
                 return
             ours = f"/stream/{self.generation}.mp3" in uri
+            if (state, ours) != self._last_transport:
+                LOG.info(
+                    "Speaker state %s, %s", state or "?",
+                    "playing our stream" if ours else f"on another source ({uri[:80] or 'none'})",
+                )
+                self._last_transport = (state, ours)
             if now >= self._grace_until:
                 if not ours:
                     LOG.info("Speaker switched to another source (%s); releasing Spotify", uri[:60])
@@ -319,17 +349,46 @@ class Bridge:
         await self._stop_stream(stop_speaker=False)
         await self._start_stream()
 
+    def log_stats(self) -> None:
+        stream = self.stream
+        if stream is None:
+            return
+        now = time.monotonic()
+        listeners = ", ".join(
+            f"{self._who(lst.remote)} {lst.sent_bytes / 1e6:.1f} MB "
+            f"in {duration(now - lst.connected_at)}"
+            for lst in stream.listeners
+        ) or "none"
+        last_pcm = (
+            f"{now - stream.last_pcm_at:.1f}s ago" if stream.last_pcm_at is not None else "never"
+        )
+        LOG.info(
+            "Streaming %d: listeners %s; last audio %s; restarts in last %s: %d",
+            self.generation, listeners, last_pcm, duration(RESTART_WINDOW), len(self._restarts),
+        )
+
+    def _who(self, host: str) -> str:
+        finder = getattr(self.sonos, "room_for_host", None)
+        room = finder(host) if callable(finder) else None
+        return f"{room} {host}" if room else host
+
     async def poll_forever(self) -> None:
         last_topology = self.clock()
+        last_stats = self.clock()
         while True:
             await asyncio.sleep(self.cfg.sonos.poll_interval)
             try:
+                now = self.clock()
                 if self.streaming:
                     await self.poll_once()
-                elif self.clock() - last_topology > TOPOLOGY_REFRESH:
-                    # keep the coordinator current (regrouping, IP changes) and prove the
-                    # speakers are reachable for the health check, even when idle
-                    last_topology = self.clock()
+                    if now - last_stats >= STATS_INTERVAL:
+                        last_stats = now
+                        self.log_stats()
+                refresh = STREAMING_TOPOLOGY_REFRESH if self.streaming else TOPOLOGY_REFRESH
+                if now - last_topology > refresh:
+                    # keep the coordinator current (regrouping, IP changes), log group
+                    # changes, and prove the speakers are reachable for the health check
+                    last_topology = now
                     await self.sonos.refresh_coordinator()
             except SonosError as err:
                 self._error(f"speaker check failed: {err}")
@@ -342,6 +401,31 @@ class Bridge:
                 await self._stop_stream(stop_speaker=True)
 
     # ------------------------------------------------------------------ status
+    # ------------------------------------------------------------- web controls
+    CONTROLS = ("play", "pause", "next", "previous")
+
+    async def control(self, action: str) -> bool:
+        """Play/pause/skip from the web page; only while Spotify has picked this device."""
+        if action not in self.CONTROLS:
+            raise ValueError(action)
+        if not getattr(self.soloist, "connected", False) or not self.active:
+            return False
+        if action == "play":
+            return await self.soloist.resume()
+        if action == "pause":
+            return await self.soloist.pause()
+        if action == "next":
+            return await self.soloist.skip_next()
+        return await self.soloist.skip_prev()
+
+    async def set_volume_from_web(self, volume: int) -> bool:
+        """Move the Spotify slider; the usual volume sync then moves the speaker."""
+        if self.cfg.sonos.volume_mode != "sync" or not self.active:
+            return False
+        if not getattr(self.soloist, "connected", False):
+            return False
+        return await self.soloist.set_volume(max(0, min(100, int(volume))))
+
     def status_dict(self) -> dict[str, Any]:
         stream = self.stream
         coord = getattr(self.sonos, "coordinator", None)
@@ -353,9 +437,11 @@ class Bridge:
             "streaming": self.streaming,
             "listeners": len(stream.listeners) if stream else 0,
             "track": self.track.display(),
+            "track_info": asdict(self.track),
             "spotify_volume": self.volume,
             "sonos_volume": self._sonos_volume,
             "volume_mode": self.cfg.sonos.volume_mode,
+            "bitrate_kbps": self.cfg.audio.bitrate_kbps,
             "room": self.cfg.sonos.room,
             "coordinator": coord.host if coord else None,
             "sonos_last_ok": getattr(self.sonos, "last_ok", None),

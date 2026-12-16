@@ -19,6 +19,8 @@ import os
 import time
 from collections.abc import AsyncIterator
 
+from .logs import duration
+
 LOG = logging.getLogger(__name__)
 
 RATE = 44100
@@ -80,8 +82,12 @@ def encoder_command(kind: str, bitrate_kbps: int) -> list[str]:
 class Listener:
     """One HTTP client (normally the Sonos coordinator)."""
 
-    def __init__(self, icy: bool) -> None:
+    def __init__(self, icy: bool, remote: str = "?") -> None:
         self.icy = icy
+        self.remote = remote
+        self.connected_at = time.monotonic()
+        self.sent_bytes = 0
+        self.dropped = False
         self.queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=256)
         self._until_meta = ICY_METAINT
         self._last_title: str | None = None
@@ -146,7 +152,7 @@ class LiveStream:
             *encoder_command(self.encoder_kind, self.bitrate_kbps),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
         )
         self._fd = os.open(self.fifo, os.O_RDONLY | os.O_NONBLOCK)
         self.running = True
@@ -154,6 +160,7 @@ class LiveStream:
         self._tasks = [
             asyncio.create_task(self._pump_pcm(), name="pump-pcm"),
             asyncio.create_task(self._pump_mp3(), name="pump-mp3"),
+            asyncio.create_task(self._log_encoder_errors(), name="encoder-stderr"),
         ]
         LOG.info("Stream started (%s, %d kbps)", self.encoder_kind, self.bitrate_kbps)
 
@@ -180,7 +187,8 @@ class LiveStream:
         for listener in list(self.listeners):
             listener.close()
         self.listeners.clear()
-        LOG.info("Stream stopped")
+        ran = time.monotonic() - self.started_at if self.started_at else 0.0
+        LOG.info("Stream stopped after %s", duration(ran))
 
     async def _read_fifo(self) -> bytes:
         """
@@ -223,6 +231,9 @@ class LiveStream:
                 # writer side not open yet (pulse restarting) or spurious wakeup
                 await asyncio.sleep(0.05)
                 continue
+            if self.last_pcm_at is None:
+                LOG.info("First audio from Soloist %.1fs after the speaker connected",
+                         time.monotonic() - t0)
             self.last_pcm_at = time.monotonic()
             stdin.write(s32le_to_s16le(data))
             await stdin.drain()
@@ -238,16 +249,34 @@ class LiveStream:
         while self.running:
             chunk = await stdout.read(4096)
             if not chunk:
-                LOG.warning("Encoder exited")
+                if self.running:
+                    code = self._proc.returncode if self._proc else None
+                    LOG.warning("Encoder exited (code %s)", code)
                 break
             for listener in list(self.listeners):
                 if not listener.feed(chunk, self.title):
-                    LOG.warning("Listener too slow; dropping it")
+                    LOG.warning(
+                        "Speaker %s not keeping up (buffer full); dropping it", listener.remote
+                    )
+                    listener.dropped = True
                     listener.close()
                     self.listeners.discard(listener)
 
-    def add_listener(self, icy: bool) -> Listener:
-        listener = Listener(icy)
+    async def _log_encoder_errors(self) -> None:
+        assert self._proc is not None
+        stderr = self._proc.stderr
+        if stderr is None:
+            return
+        while True:
+            line = await stderr.readline()
+            if not line:
+                return
+            text = line.decode(errors="replace").strip()
+            if text:
+                LOG.warning("Encoder: %s", text[:300])
+
+    def add_listener(self, icy: bool, remote: str = "?") -> Listener:
+        listener = Listener(icy, remote)
         self.listeners.add(listener)
         self._has_listener.set()
         return listener
