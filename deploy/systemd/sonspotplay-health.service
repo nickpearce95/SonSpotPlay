@@ -1,0 +1,8 @@
+[Unit]
+Description=SonSpotPlay health check
+After=sonspotplay.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/sonspotplay-health
+DynamicUser=yes

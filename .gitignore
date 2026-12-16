@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+# never commit secrets or box-specific config
+soloist-api-key*
+health.env
+*.toml.local

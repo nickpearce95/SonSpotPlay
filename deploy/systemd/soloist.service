@@ -1,0 +1,29 @@
+[Unit]
+Description=Spotify Soloist (official Spotify Connect daemon)
+Wants=network-online.target sonspotplay-pulse.service
+After=network-online.target sonspotplay-pulse.service
+# keep retrying forever: an unattended box must recover on its own
+StartLimitIntervalSec=0
+
+[Service]
+User=sonspotplay
+Group=sonspotplay
+# runs as root (+): installs a fresh build if missing or expired (exit code 10)
+ExecStartPre=+/usr/local/bin/soloist-update ensure
+LoadCredential=soloist-api-key:/etc/sonspotplay/soloist-api-key
+ExecStart=/usr/local/bin/soloist-run
+Restart=always
+RestartSec=10
+TimeoutStopSec=10
+MemoryHigh=600M
+MemoryMax=800M
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/sonspotplay /run/sonspotplay
+StateDirectory=sonspotplay
+StateDirectoryMode=0750
+
+[Install]
+WantedBy=multi-user.target

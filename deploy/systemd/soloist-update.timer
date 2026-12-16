@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily Soloist build refresh
+
+[Timer]
+OnCalendar=*-*-* 03:30
+RandomizedDelaySec=45m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

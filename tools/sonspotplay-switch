@@ -1,0 +1,32 @@
+#!/bin/sh
+# Switch the Spotify engine: Soloist (official, default) or SpotConnect (fallback).
+#   sudo sonspotplay-switch soloist | spotconnect | status
+set -eu
+SOLOIST_UNITS="sonspotplay-pulse.service soloist.service sonspotplay.service"
+SPOTCONNECT_UNITS="spotupnp.service"
+
+case "${1:-status}" in
+    soloist)
+        systemctl disable --now $SPOTCONNECT_UNITS 2>/dev/null || true
+        systemctl enable --now $SOLOIST_UNITS sonspotplay-health.timer soloist-update.timer
+        echo "Soloist bridge enabled; SpotConnect disabled."
+        ;;
+    spotconnect)
+        if [ ! -x /opt/spotconnect/spotupnp ]; then
+            echo "SpotConnect not installed: run sudo spotconnect-install first" >&2
+            exit 1
+        fi
+        systemctl disable --now $SOLOIST_UNITS 2>/dev/null || true
+        systemctl enable --now $SPOTCONNECT_UNITS
+        echo "SpotConnect enabled; Soloist bridge disabled (the health timer will report this)."
+        ;;
+    status)
+        for u in $SOLOIST_UNITS $SPOTCONNECT_UNITS sonspotplay-health.timer soloist-update.timer; do
+            printf '%-30s %s\n' "$u" "$(systemctl is-active "$u" 2>/dev/null || true)"
+        done
+        ;;
+    *)
+        echo "usage: $0 soloist|spotconnect|status" >&2
+        exit 2
+        ;;
+esac

@@ -1,0 +1,8 @@
+[Unit]
+Description=Refresh the Spotify Soloist build before it expires
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/soloist-update refresh --min-days 21 --restart

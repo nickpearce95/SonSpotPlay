@@ -1,0 +1,27 @@
+[Unit]
+Description=SonSpotPlay private PulseAudio (audio capture for Soloist)
+After=systemd-tmpfiles-setup.service
+
+[Service]
+User=sonspotplay
+Group=sonspotplay
+Environment=HOME=/run/sonspotplay/pulse
+Environment=XDG_RUNTIME_DIR=/run/sonspotplay/pulse
+Environment=PULSE_RUNTIME_PATH=/run/sonspotplay/pulse
+Environment=PULSE_STATE_PATH=/run/sonspotplay/pulse
+ExecStartPre=/bin/sh -c 'rm -f /run/sonspotplay/pulse/pid /run/sonspotplay/pulse/*.pcm'
+ExecStart=/usr/bin/pulseaudio --daemonize=no -n --exit-idle-time=-1 --use-pid-file=no \
+    --log-target=journal --resample-method=speex-float-1 \
+    --file=/etc/sonspotplay/pulse/sonspotplay.pa
+Restart=always
+RestartSec=3
+StartLimitIntervalSec=0
+MemoryMax=96M
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/run/sonspotplay
+
+[Install]
+WantedBy=multi-user.target

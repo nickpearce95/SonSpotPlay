@@ -1,0 +1,50 @@
+#!/bin/sh
+# Start Spotify Soloist as a Spotify Connect device (exec'd by soloist.service).
+# The API key comes from a systemd credential so it never appears in unit files or
+# the environment. Note: Soloist only accepts it on the command line, so it is
+# visible in /proc to local users of this box (there are none besides the admin).
+set -eu
+
+CONF=/etc/sonspotplay/sonspotplay.toml
+KEY_FILE="${CREDENTIALS_DIRECTORY:-/etc/sonspotplay}/soloist-api-key"
+BIN=/opt/soloist/current/soloist
+DATA_DIR=/var/lib/sonspotplay/soloist
+CACHE_DIR=/run/sonspotplay/soloist-cache
+CACHE_MB="${SOLOIST_CACHE_MB:-64}"
+
+# device name from [bridge] device_name in the config (falls back to a default)
+NAME=$(python3 - "$CONF" <<'PY'
+import sys, tomllib
+try:
+    with open(sys.argv[1], "rb") as fh:
+        print(tomllib.load(fh).get("bridge", {}).get("device_name", "Kitchen (bridge)"))
+except OSError:
+    print("Kitchen (bridge)")
+PY
+)
+
+if [ ! -s "$KEY_FILE" ]; then
+    echo "soloist-run: no API key at $KEY_FILE (run: sudo sonspotplay-set-api-key)" >&2
+    exit 78  # EX_CONFIG: systemd will keep retrying slowly
+fi
+if [ ! -x "$BIN" ]; then
+    echo "soloist-run: Soloist not installed (run: sudo soloist-update ensure)" >&2
+    exit 78
+fi
+
+mkdir -p "$DATA_DIR" "$CACHE_DIR"
+# stale endpoint files would point the bridge at a dead port
+rm -f "$DATA_DIR/ws.addr" "$DATA_DIR/ws.port"
+
+export PULSE_SERVER="unix:/run/sonspotplay/pulse/native"
+export PULSE_SINK="sonspotplay"
+
+KEY=$(cat "$KEY_FILE")
+exec "$BIN" \
+    --device-name "$NAME" \
+    --api-key "$KEY" \
+    --data-dir "$DATA_DIR" \
+    --cache-dir "$CACHE_DIR" \
+    --cache-size "$CACHE_MB" \
+    --initial-volume 100 \
+    --ws 127.0.0.1:0

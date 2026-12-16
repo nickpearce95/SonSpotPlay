@@ -1,0 +1,343 @@
+#!/usr/bin/env python3
+"""
+Install, refresh and roll back the Spotify Soloist binary (stdlib only, run as root).
+
+Soloist builds expire 90 days after their build date (the daemon then exits with
+code 10). This tool keeps a fresh build installed:
+
+  soloist-update ensure     install if missing or expired (used before every start)
+  soloist-update refresh    replace when < --min-days left or Spotify has a newer build
+  soloist-update force      download and install now
+  soloist-update rollback   switch back to the previous build
+  soloist-update status     print JSON status (exit 1 if missing/expired)
+
+Layout:
+  /opt/soloist/releases/<sha256-prefix>/soloist   validated builds
+  /opt/soloist/current  -> releases/...            the active build
+  /opt/soloist/previous -> releases/...            the build before it
+  /opt/soloist/metadata.json                       metadata of the active build
+
+Downloads come only from soloist-builds.spotifycdn.com and only after the operator
+recorded consent in /etc/sonspotplay/soloist-consent (Spotify's terms apply).
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(os.environ.get("SOLOIST_ROOT", "/opt/soloist"))
+RUN_AS = os.environ.get("SOLOIST_USER", "sonspotplay")
+CONSENT_FILE = Path(os.environ.get("SOLOIST_CONSENT", "/etc/sonspotplay/soloist-consent"))
+CDN = "https://soloist-builds.spotifycdn.com/soloist_release_{arch}.tar.gz"
+ARCH = {"x86_64": "x86_64", "amd64": "x86_64", "aarch64": "arm64", "arm64": "arm64"}
+ELF_MACHINE = {"x86_64": 0x3E, "arm64": 0xB7}
+EXPIRY_S = 90 * 86400
+MAX_ARCHIVE = 64 * 1024 * 1024
+MAX_BINARY = 128 * 1024 * 1024
+EXIT_EXPIRED = 10
+KEEP_RELEASES = 3
+
+VERSION_RE = re.compile(r"\bv?(\d+\.\d+(?:\.\d+)*)\b")
+BUILD_EPOCH_RE = re.compile(r"\bbuild\s+(\d{9,11})\b")
+DATE_RE = re.compile(r"\((\d{8})\)")
+
+
+def log(msg: str) -> None:
+    print(f"soloist-update: {msg}", file=sys.stderr)
+
+
+def arch() -> str:
+    machine = platform.machine().lower()
+    if machine not in ARCH:
+        raise SystemExit(f"no official Soloist build for {machine}")
+    return ARCH[machine]
+
+
+def parse_version(output: str) -> tuple[str | None, float | None]:
+    version = m.group(1) if (m := VERSION_RE.search(output)) else None
+    build = None
+    if m := BUILD_EPOCH_RE.search(output):
+        epoch = float(m.group(1))
+        if 1_500_000_000 <= epoch <= 4_100_000_000:
+            build = epoch
+    if build is None and (m := DATE_RE.search(output)):
+        build = time.mktime(time.strptime(m.group(1), "%Y%m%d"))
+    return version, build
+
+
+def days_left(build_ts: float | None) -> float | None:
+    return None if build_ts is None else (build_ts + EXPIRY_S - time.time()) / 86400
+
+
+def read_meta(path: Path = ROOT / "metadata.json") -> dict:
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def check_elf(path: Path, arch_name: str) -> None:
+    header = path.read_bytes()[:20]
+    if header[:4] != b"\x7fELF" or header[4] != 2:
+        raise ValueError("not a 64-bit ELF binary")
+    if int.from_bytes(header[18:20], "little") != ELF_MACHINE[arch_name]:
+        raise ValueError("ELF machine does not match this architecture")
+
+
+def host_has_avx() -> bool:
+    try:
+        flags = Path("/proc/cpuinfo").read_text()
+    except OSError:
+        return True  # cannot tell; don't block
+    return bool(re.search(r"^flags\s*:.*\bavx\b", flags, re.M))
+
+
+def count_avx(path: Path) -> int | None:
+    """Count AVX-class instructions with objdump (None if objdump is unavailable)."""
+    if shutil.which("objdump") is None:
+        return None
+    proc = subprocess.Popen(
+        ["objdump", "-d", "--no-show-raw-insn", str(path)],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+    )
+    vex = re.compile(r"\t(v[a-z0-9]+)\s.*%[xyz]mm|%[yz]mm")
+    count = 0
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        if vex.search(line):
+            count += 1
+    proc.wait()
+    return count
+
+
+def run_version(binary: Path) -> tuple[int, str]:
+    kwargs: dict = {}
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        try:
+            import pwd
+
+            pwd.getpwnam(RUN_AS)
+            kwargs = {"user": RUN_AS, "group": RUN_AS}  # never run Spotify's binary as root
+        except KeyError:
+            pass
+    proc = subprocess.run(
+        [str(binary), "--version"], capture_output=True, text=True, timeout=15,
+        cwd="/", **kwargs,
+    )
+    return proc.returncode, (proc.stdout + proc.stderr).strip()
+
+
+def download(arch_name: str, dest: Path) -> dict:
+    url = CDN.format(arch=arch_name)
+    req = urllib.request.Request(url, headers={"User-Agent": "sonspotplay-soloist-update"})
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        final = resp.geturl()
+        if not re.match(r"https://([a-z0-9-]+\.)*(spotifycdn\.com|spotify\.com)/", final):
+            raise ValueError(f"redirected outside Spotify: {final}")
+        size = 0
+        digest = hashlib.sha256()
+        with dest.open("wb") as fh:
+            while chunk := resp.read(1 << 16):
+                size += len(chunk)
+                if size > MAX_ARCHIVE:
+                    raise ValueError("archive larger than expected")
+                digest.update(chunk)
+                fh.write(chunk)
+        return {
+            "url": url,
+            "etag": resp.headers.get("ETag"),
+            "last_modified": resp.headers.get("Last-Modified"),
+            "archive_sha256": digest.hexdigest(),
+        }
+
+
+def remote_etag(arch_name: str) -> str | None:
+    req = urllib.request.Request(
+        CDN.format(arch=arch_name), method="HEAD",
+        headers={"User-Agent": "sonspotplay-soloist-update"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return resp.headers.get("ETag")
+    except OSError as err:
+        log(f"HEAD failed: {err}")
+        return None
+
+
+def extract_binary(archive: Path, dest: Path) -> None:
+    with tarfile.open(archive, "r:gz") as tar:
+        members = [m for m in tar.getmembers() if Path(m.name).name == "soloist" and m.isreg()]
+        if len(members) != 1:
+            raise ValueError("archive does not contain exactly one 'soloist' binary")
+        member = members[0]
+        if member.size > MAX_BINARY:
+            raise ValueError("binary larger than expected")
+        src = tar.extractfile(member)
+        assert src is not None
+        with dest.open("wb") as fh:
+            shutil.copyfileobj(src, fh)
+    dest.chmod(0o755)
+
+
+def swap_link(name: str, target: Path) -> None:
+    tmp = ROOT / f".{name}.tmp"
+    if tmp.is_symlink() or tmp.exists():
+        tmp.unlink()
+    tmp.symlink_to(target.relative_to(ROOT))
+    os.replace(tmp, ROOT / name)
+
+
+def prune() -> None:
+    keep = {p.resolve() for p in (ROOT / "current", ROOT / "previous") if p.exists()}
+    releases = sorted((ROOT / "releases").glob("*"), key=lambda p: p.stat().st_mtime, reverse=True)
+    for rel in releases[KEEP_RELEASES:]:
+        if rel.resolve() not in keep:
+            shutil.rmtree(rel, ignore_errors=True)
+
+
+def install(allow_avx: bool = False) -> dict:
+    if not CONSENT_FILE.exists():
+        raise SystemExit(
+            f"no download consent recorded ({CONSENT_FILE}); run the installer or "
+            "create it after reading Spotify's Soloist terms"
+        )
+    arch_name = arch()
+    (ROOT / "releases").mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=ROOT) as tmpdir:
+        tmp = Path(tmpdir)
+        tmp.chmod(0o755)  # the unprivileged version check must be able to run it
+        info = download(arch_name, tmp / "soloist.tar.gz")
+        binary = tmp / "soloist"
+        extract_binary(tmp / "soloist.tar.gz", binary)
+        check_elf(binary, arch_name)
+        sha = hashlib.sha256(binary.read_bytes()).hexdigest()
+        if not host_has_avx():
+            avx = count_avx(binary)
+            if avx is None:
+                log("objdump not found; skipping the AVX check (install binutils)")
+            elif avx and not allow_avx:
+                raise SystemExit(
+                    f"this build uses {avx} AVX instructions and this CPU has no AVX; "
+                    "keeping the current build"
+                )
+        code, output = run_version(binary)
+        if code not in (0, EXIT_EXPIRED):
+            raise SystemExit(f"new build failed to run (exit {code}): {output[:200]}")
+        version, build_ts = parse_version(output)
+        if code == EXIT_EXPIRED or ((d := days_left(build_ts)) is not None and d <= 0):
+            raise SystemExit("Spotify is serving an already-expired build; keeping the current one")
+        release = ROOT / "releases" / sha[:16]
+        release.mkdir(exist_ok=True)
+        os.replace(binary, release / "soloist")
+    meta = {
+        "version": version,
+        "build_timestamp": build_ts,
+        "sha256": sha,
+        "installed_at": time.time(),
+        "version_output": output[:300],
+        **info,
+    }
+    (release / "metadata.json").write_text(json.dumps(meta, indent=2))
+    current = ROOT / "current"
+    if current.exists() and current.resolve() != release.resolve():
+        swap_link("previous", current.resolve())
+    swap_link("current", release)
+    (ROOT / "metadata.json").write_text(json.dumps(meta, indent=2))
+    os.chmod(ROOT / "metadata.json", 0o644)
+    prune()
+    log(f"installed Soloist {version} (build {build_ts}, {days_left(build_ts):.0f} days left)")
+    return meta
+
+
+def restart_services() -> None:
+    if shutil.which("systemctl"):
+        subprocess.run(["systemctl", "try-restart", "soloist.service"], check=False)
+
+
+def status() -> int:
+    meta = read_meta()
+    binary = ROOT / "current" / "soloist"
+    left = days_left(meta.get("build_timestamp"))
+    ok = binary.exists() and (left is None or left > 0)
+    print(json.dumps({
+        "installed": binary.exists(),
+        "version": meta.get("version"),
+        "days_left": None if left is None else round(left, 1),
+        "previous": (ROOT / "previous").exists(),
+        "ok": ok,
+    }, indent=2))
+    return 0 if ok else 1
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("action", choices=["ensure", "refresh", "force", "rollback", "status"])
+    parser.add_argument("--min-days", type=float, default=21.0)
+    parser.add_argument("--restart", action="store_true", help="restart soloist.service after a change")
+    parser.add_argument("--allow-avx", action="store_true")
+    args = parser.parse_args()
+
+    if args.action == "status":
+        return status()
+
+    meta = read_meta()
+    binary = ROOT / "current" / "soloist"
+    left = days_left(meta.get("build_timestamp"))
+    changed = False
+    try:
+        if args.action == "ensure":
+            expired = binary.exists() and run_version(binary)[0] == EXIT_EXPIRED
+            if not binary.exists() or expired or (left is not None and left <= 1):
+                install(args.allow_avx)
+                changed = True
+        elif args.action == "refresh":
+            due = not binary.exists() or left is None or left < args.min_days
+            if not due:
+                etag = remote_etag(arch())
+                due = bool(etag and meta.get("etag") and etag != meta.get("etag"))
+                if due:
+                    log("Spotify has published a newer build")
+            if due:
+                install(args.allow_avx)
+                changed = True
+            else:
+                log(f"current build fine ({left:.0f} days left)")
+        elif args.action == "force":
+            install(args.allow_avx)
+            changed = True
+        elif args.action == "rollback":
+            previous = ROOT / "previous"
+            if not previous.exists():
+                raise SystemExit("no previous build to roll back to")
+            prev_target = previous.resolve()
+            cur_target = (ROOT / "current").resolve()
+            swap_link("current", prev_target)
+            swap_link("previous", cur_target)
+            shutil.copyfile(prev_target / "metadata.json", ROOT / "metadata.json")
+            log(f"rolled back to {prev_target.name}")
+            changed = True
+    except SystemExit:
+        raise
+    except Exception as err:  # network, archive, validation
+        log(f"failed: {err}")
+        return 1 if binary.exists() else 2
+    if changed and args.restart:
+        restart_services()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

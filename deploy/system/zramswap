@@ -1,0 +1,4 @@
+# Compressed swap in RAM: headroom for the 2 GB box without wearing the eMMC.
+ALGO=zstd
+PERCENT=50
+PRIORITY=100

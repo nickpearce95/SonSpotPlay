@@ -1,0 +1,6 @@
+# Private PulseAudio used only to capture Soloist's audio (no sound card needed).
+# The pipe sink renders only as fast as the bridge reads the FIFO, so the bridge
+# controls pacing; nothing is ever played locally.
+load-module module-native-protocol-unix socket=/run/sonspotplay/pulse/native auth-anonymous=1
+load-module module-pipe-sink sink_name=sonspotplay file=/run/sonspotplay/pulse/sonspotplay.pcm format=s32le rate=44100 channels=2 sink_properties=device.description=SonSpotPlay
+set-default-sink sonspotplay

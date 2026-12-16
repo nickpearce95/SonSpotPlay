@@ -1,0 +1,35 @@
+# /etc/sonspotplay/sonspotplay.toml
+# Restart after editing:  sudo systemctl restart soloist sonspotplay
+
+[bridge]
+# Name shown in the Spotify app's device list
+device_name = "Kitchen (bridge)"
+http_port = 8097
+# LAN address the speakers use to fetch the stream; leave empty to auto-detect
+advertise_host = ""
+log_level = "INFO"
+
+[sonos]
+# Room name exactly as in the Sonos app
+room = "Kitchen"
+# One or more speaker IPs to ask for the room layout (any speaker in the house
+# works; give it a DHCP reservation on the router). The room's group coordinator
+# is found automatically, so stereo pairs and regrouping are handled.
+seed_hosts = ["192.168.1.50"]
+# "sync": the Spotify volume slider drives the Sonos volume and vice versa
+# "fixed": Spotify always outputs full volume; set loudness in the Sonos app
+volume_mode = "sync"
+# Sonos volume that Spotify 100% maps to (keep small speakers from clipping)
+max_volume = 100
+poll_interval = 3.0
+
+[audio]
+# "lame" (default, small) or "ffmpeg"
+encoder = "lame"
+bitrate_kbps = 320
+burst_seconds = 1.5
+stall_seconds = 8.0
+
+[soloist]
+data_dir = "/var/lib/sonspotplay/soloist"
+metadata_file = "/opt/soloist/metadata.json"

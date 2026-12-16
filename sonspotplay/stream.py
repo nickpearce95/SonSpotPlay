@@ -1,0 +1,260 @@
+"""
+Audio path: PulseAudio pipe-sink FIFO -> paced PCM -> MP3 encoder -> HTTP listeners.
+
+- The pipe-sink only renders as fast as its FIFO is read, so this reader is the
+  single pacing owner: it reads at real time after a short initial burst. While no
+  stream runs nothing reads the FIFO, the FIFO fills, and Soloist holds back
+  (reporting "buffering").
+- The FIFO carries s32le/44.1 kHz/2ch (volume compensation happens in PulseAudio at
+  full precision). We keep the top 16 bits of each sample with C-speed slicing,
+  giving s16le for the encoder.
+- The pipe-sink never signals end of stream; the bridge stops the stream itself.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import time
+from collections.abc import AsyncIterator
+
+LOG = logging.getLogger(__name__)
+
+RATE = 44100
+CHANNELS = 2
+IN_BYTES_PER_FRAME = 4 * CHANNELS  # s32le
+IN_BYTES_PER_SEC = RATE * IN_BYTES_PER_FRAME
+READ_CHUNK = IN_BYTES_PER_FRAME * 1024  # ~23 ms
+ICY_METAINT = 16000
+
+
+def s32le_to_s16le(data: bytes) -> bytes:
+    """Keep the high 16 bits of every little-endian 32-bit sample."""
+    usable = len(data) - (len(data) % 4)
+    out = bytearray(usable // 2)
+    out[0::2] = data[2:usable:4]
+    out[1::2] = data[3:usable:4]
+    return bytes(out)
+
+
+def drain_fifo(path: str) -> int:
+    """Read and drop whatever the FIFO holds right now, without waiting for more."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return 0
+    drained = 0
+    try:
+        while chunk := os.read(fd, 65536):
+            drained += len(chunk)
+    except BlockingIOError:
+        pass
+    finally:
+        os.close(fd)
+    return drained
+
+
+def icy_block(title: str) -> bytes:
+    """One ICY metadata block: length byte (x16) + padded ``StreamTitle='...';``."""
+    safe = title.replace("'", "’")
+    payload = f"StreamTitle='{safe}';".encode("utf-8")[: 255 * 16]
+    blocks = (len(payload) + 15) // 16
+    return bytes([blocks]) + payload.ljust(blocks * 16, b"\0")
+
+
+def encoder_command(kind: str, bitrate_kbps: int) -> list[str]:
+    if kind == "ffmpeg":
+        return [
+            "ffmpeg", "-hide_banner", "-loglevel", "error",
+            "-f", "s16le", "-ar", str(RATE), "-ac", str(CHANNELS), "-i", "pipe:0",
+            "-c:a", "libmp3lame", "-b:a", f"{bitrate_kbps}k", "-f", "mp3", "pipe:1",
+        ]
+    return [
+        "lame", "--silent", "-r", "-s", "44.1", "--bitwidth", "16", "--signed",
+        "--little-endian", "-m", "j", "--cbr", "-b", str(bitrate_kbps), "-q", "5", "--flush",
+        "-", "-",
+    ]
+
+
+class Listener:
+    """One HTTP client (normally the Sonos coordinator)."""
+
+    def __init__(self, icy: bool) -> None:
+        self.icy = icy
+        self.queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=256)
+        self._until_meta = ICY_METAINT
+        self._last_title: str | None = None
+
+    def feed(self, chunk: bytes, title: str) -> bool:
+        """Queue a chunk (with ICY blocks interleaved). False if the client is too slow."""
+        if self.icy:
+            parts = []
+            while chunk:
+                take = min(self._until_meta, len(chunk))
+                parts.append(chunk[:take])
+                chunk = chunk[take:]
+                self._until_meta -= take
+                if self._until_meta == 0:
+                    if title != self._last_title:
+                        parts.append(icy_block(title))
+                        self._last_title = title
+                    else:
+                        parts.append(b"\0")
+                    self._until_meta = ICY_METAINT
+            chunk = b"".join(parts)
+        try:
+            self.queue.put_nowait(chunk)
+            return True
+        except asyncio.QueueFull:
+            return False
+
+    def close(self) -> None:
+        try:
+            self.queue.put_nowait(None)
+        except asyncio.QueueFull:
+            pass
+
+    async def chunks(self) -> AsyncIterator[bytes]:
+        while (chunk := await self.queue.get()) is not None:
+            yield chunk
+
+
+class LiveStream:
+    """One stream generation: started on play, stopped on pause/inactive."""
+
+    def __init__(self, fifo: str, encoder: str, bitrate_kbps: int, burst_seconds: float) -> None:
+        self.fifo = fifo
+        self.encoder_kind = encoder
+        self.bitrate_kbps = bitrate_kbps
+        self.burst_bytes = int(burst_seconds * IN_BYTES_PER_SEC)
+        self.listeners: set[Listener] = set()
+        self.title = ""
+        self.last_pcm_at: float | None = None
+        self.started_at: float | None = None
+        self._proc: asyncio.subprocess.Process | None = None
+        self._tasks: list[asyncio.Task] = []
+        self._fd: int | None = None
+        self._has_listener = asyncio.Event()
+        self.running = False
+
+    async def start(self) -> None:
+        dropped = await asyncio.to_thread(drain_fifo, self.fifo)
+        if dropped:
+            LOG.debug("Discarded %d stale bytes from the FIFO", dropped)
+        self._proc = await asyncio.create_subprocess_exec(
+            *encoder_command(self.encoder_kind, self.bitrate_kbps),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        self._fd = os.open(self.fifo, os.O_RDONLY | os.O_NONBLOCK)
+        self.running = True
+        self.started_at = time.monotonic()
+        self._tasks = [
+            asyncio.create_task(self._pump_pcm(), name="pump-pcm"),
+            asyncio.create_task(self._pump_mp3(), name="pump-mp3"),
+        ]
+        LOG.info("Stream started (%s, %d kbps)", self.encoder_kind, self.bitrate_kbps)
+
+    async def stop(self) -> None:
+        if not self.running:
+            return
+        self.running = False
+        for task in self._tasks:
+            task.cancel()
+        for task in self._tasks:
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+        self._tasks = []
+        if self._fd is not None:
+            os.close(self._fd)
+            self._fd = None
+        if self._proc is not None:
+            if self._proc.returncode is None:
+                self._proc.kill()
+                await self._proc.wait()
+            self._proc = None
+        for listener in list(self.listeners):
+            listener.close()
+        self.listeners.clear()
+        LOG.info("Stream stopped")
+
+    async def _read_fifo(self) -> bytes:
+        """
+        Read one chunk, waiting briefly for data; b"" means nothing yet (never EOF).
+
+        Readiness notification on FIFOs is not fully reliable everywhere (macOS kqueue
+        can miss a wake-up when the writer appears after the reader), so the wait is
+        capped and the read retried: worst case is a 50 ms poll, never a stall.
+        """
+        assert self._fd is not None
+        try:
+            return os.read(self._fd, READ_CHUNK)
+        except BlockingIOError:
+            pass
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[None] = loop.create_future()
+        loop.add_reader(self._fd, lambda: fut.done() or fut.set_result(None))
+        try:
+            await asyncio.wait_for(fut, 0.05)
+        except TimeoutError:
+            pass
+        finally:
+            loop.remove_reader(self._fd)
+        try:
+            return os.read(self._fd, READ_CHUNK)
+        except BlockingIOError:
+            return b""
+
+    async def _pump_pcm(self) -> None:
+        assert self._proc is not None and self._proc.stdin is not None
+        stdin = self._proc.stdin
+        # do not read (and lose) audio before the speaker has connected; meanwhile the
+        # FIFO fills and Soloist holds back, so nothing is skipped
+        await self._has_listener.wait()
+        sent = 0
+        t0 = time.monotonic()
+        while self.running:
+            data = await self._read_fifo()
+            if not data:
+                # writer side not open yet (pulse restarting) or spurious wakeup
+                await asyncio.sleep(0.05)
+                continue
+            self.last_pcm_at = time.monotonic()
+            stdin.write(s32le_to_s16le(data))
+            await stdin.drain()
+            sent += len(data)
+            # pace: never more than burst_bytes ahead of real time
+            ahead = (sent - self.burst_bytes) / IN_BYTES_PER_SEC - (time.monotonic() - t0)
+            if ahead > 0:
+                await asyncio.sleep(ahead)
+
+    async def _pump_mp3(self) -> None:
+        assert self._proc is not None and self._proc.stdout is not None
+        stdout = self._proc.stdout
+        while self.running:
+            chunk = await stdout.read(4096)
+            if not chunk:
+                LOG.warning("Encoder exited")
+                break
+            for listener in list(self.listeners):
+                if not listener.feed(chunk, self.title):
+                    LOG.warning("Listener too slow; dropping it")
+                    listener.close()
+                    self.listeners.discard(listener)
+
+    def add_listener(self, icy: bool) -> Listener:
+        listener = Listener(icy)
+        self.listeners.add(listener)
+        self._has_listener.set()
+        return listener
+
+    def remove_listener(self, listener: Listener) -> None:
+        self.listeners.discard(listener)
+
+    @property
+    def encoder_alive(self) -> bool:
+        return self._proc is not None and self._proc.returncode is None

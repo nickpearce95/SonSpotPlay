@@ -1,0 +1,16 @@
+#!/bin/sh
+# Store the Spotify developer API key used by Soloist (root-only file, read via a
+# systemd credential). Reads from stdin so the key never lands in shell history.
+set -eu
+umask 077
+install -d -m 0755 /etc/sonspotplay
+printf 'Paste the Soloist API key, then press Enter: ' >&2
+stty -echo 2>/dev/null || true
+IFS= read -r KEY
+stty echo 2>/dev/null || true
+echo >&2
+[ -n "$KEY" ] || { echo "empty key, nothing changed" >&2; exit 1; }
+printf '%s' "$KEY" > /etc/sonspotplay/soloist-api-key.new
+chmod 0600 /etc/sonspotplay/soloist-api-key.new
+mv /etc/sonspotplay/soloist-api-key.new /etc/sonspotplay/soloist-api-key
+echo "Saved. Restart with: sudo systemctl restart soloist" >&2

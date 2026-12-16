@@ -1,0 +1,26 @@
+[Unit]
+Description=SonSpotPlay bridge (Soloist audio to Sonos over UPnP)
+Wants=network-online.target soloist.service sonspotplay-pulse.service
+After=network-online.target sonspotplay-pulse.service
+StartLimitIntervalSec=0
+
+[Service]
+User=sonspotplay
+Group=sonspotplay
+WorkingDirectory=/opt/sonspotplay
+Environment=PYTHONPATH=/opt/sonspotplay
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 -m sonspotplay --config /etc/sonspotplay/sonspotplay.toml
+Restart=always
+RestartSec=3
+TimeoutStopSec=10
+MemoryMax=192M
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/run/sonspotplay
+ReadOnlyPaths=/var/lib/sonspotplay
+
+[Install]
+WantedBy=multi-user.target

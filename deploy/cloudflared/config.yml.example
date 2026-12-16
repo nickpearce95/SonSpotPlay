@@ -1,0 +1,14 @@
+# Only needed for a locally-managed tunnel. The simpler route is a remote-managed
+# tunnel: create it in the Cloudflare dashboard and run its install command
+# (sudo cloudflared service install <token>); then add the same two routes there.
+tunnel: <TUNNEL-UUID>
+credentials-file: /etc/cloudflared/<TUNNEL-UUID>.json
+
+ingress:
+  # SSH: protect with a Cloudflare Access application (email one-time PIN)
+  - hostname: sonspotplay-ssh.example.com
+    service: ssh://localhost:22
+  # Status page + /status.json: protect with the same Access policy
+  - hostname: sonspotplay.example.com
+    service: http://localhost:8097
+  - service: http_status:404

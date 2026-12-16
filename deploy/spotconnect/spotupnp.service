@@ -1,0 +1,22 @@
+[Unit]
+Description=SpotConnect spotupnp (fallback Spotify Connect engine, disabled by default)
+Wants=network-online.target
+After=network-online.target
+Conflicts=soloist.service sonspotplay.service
+StartLimitIntervalSec=0
+
+[Service]
+User=sonspotplay
+Group=sonspotplay
+WorkingDirectory=/var/lib/spotconnect
+ExecStart=/opt/spotconnect/spotupnp -Z -x /var/lib/spotconnect/spotupnp.xml
+Restart=always
+RestartSec=5
+MemoryMax=192M
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/spotconnect
+
+[Install]
+WantedBy=multi-user.target
