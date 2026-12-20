@@ -173,7 +173,14 @@ class Bridge:
             if event.volume is not None:
                 await self._on_spotify_volume(event.volume)
         elif event.type == "error":
-            self._error(f"soloist error: {event.fields.get('message')}")
+            message = event.fields.get("message")
+            if not self.active and "requires authentication" in str(message).lower():
+                # normal while nobody has picked the device yet: get_state at startup
+                # is answered this way until someone signs in from the Spotify app
+                LOG.info("Soloist isn't signed in to Spotify yet (normal until someone "
+                         "picks %s in Spotify)", self.cfg.bridge.device_name)
+            else:
+                self._error(f"soloist error: {message}")
         await self.reconcile()
 
     def _set_track(self, track: TrackInfo) -> None:

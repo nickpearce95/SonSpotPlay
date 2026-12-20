@@ -5,6 +5,14 @@ After=sonspotplay.service
 [Service]
 Type=oneshot
 ExecStart=/usr/local/bin/sonspotplay-health
-DynamicUser=yes
+# A fixed user, not DynamicUser=yes: a dynamic user can't query systemd over D-Bus
+# on Debian 13 ("Transport endpoint is not connected"), so every service looked down.
+User=sonspotplay
+Group=sonspotplay
 # the healthchecks.io URL is a secret: the file is root-only, the check gets a copy
 LoadCredential=health.env:/etc/sonspotplay/health.env
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictSUIDSGID=yes

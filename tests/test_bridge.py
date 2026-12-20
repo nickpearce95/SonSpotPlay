@@ -361,3 +361,18 @@ def test_stream_address_is_worked_out_again_for_each_stream(run, caplog):
     with caplog.at_level("WARNING"):
         run(go())
     assert "address changed from 10.0.0.9 to 10.0.0.44" in caplog.text
+
+
+def test_not_signed_in_reply_is_not_recorded_as_a_problem(run):
+    async def go():
+        bridge, *_ = make()
+        await bridge.on_soloist_event(ev("auth_state", logged_in=False, is_active=False))
+        await bridge.on_soloist_event(ev("error", message="command requires authentication"))
+        assert bridge.last_error is None
+        # a real error still counts, and so does an auth error once in use
+        await bridge.on_soloist_event(ev("error", message="audio device lost"))
+        assert bridge.last_error == "soloist error: audio device lost"
+        await bridge.on_soloist_event(ev("auth_state", logged_in=True, is_active=True))
+        await bridge.on_soloist_event(ev("error", message="command requires authentication"))
+        assert bridge.last_error == "soloist error: command requires authentication"
+    run(go())
