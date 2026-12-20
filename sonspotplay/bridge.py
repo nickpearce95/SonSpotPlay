@@ -255,6 +255,12 @@ class Bridge:
             return
         self.stream = stream
         self._refresh_advertise_host()
+        if not self.advertise_host:
+            self._error("cannot start stream: this box has no network address yet")
+            await stream.stop()
+            self.stream = None
+            await self._schedule_retry()
+            return
         try:
             if self.cfg.sonos.volume_mode == "sync":
                 await self._adopt_speaker_volume()

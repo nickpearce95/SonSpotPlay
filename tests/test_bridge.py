@@ -513,3 +513,33 @@ def test_room_joining_another_rooms_group_releases_instead_of_taking_it_over(run
         assert not bridge.streaming and bridge.generation == gen
         assert not any(c[0] == "play_stream" for c in sonos.calls[1:])
     run(go())
+
+
+def test_no_network_address_yet_retries_instead_of_sending_a_broken_url(run, monkeypatch):
+    # at boot the bridge can start before DHCP has given the box an address
+    monkeypatch.setattr(bridge_mod, "RETRY_STEP", 60.0)
+
+    async def go():
+        bridge, soloist, sonos, *_ = make()
+        bridge.advertise_host = ""
+
+        def offline():
+            raise OSError(101, "Network is unreachable")
+        bridge.detect_host = offline
+        await bridge.on_soloist_event(ev("playback_state", status="playing", is_active=True))
+        assert not any(c[0] == "play_stream" for c in sonos.calls)
+        assert not bridge.streaming and "no network address" in bridge.last_error
+        assert bridge._retry_task is not None
+        bridge._retry_task.cancel()
+    run(go())
+
+
+def test_startup_without_network_does_not_crash(caplog):
+    from sonspotplay.__main__ import startup_host
+
+    def offline():
+        raise OSError(101, "Network is unreachable")
+    assert startup_host("", offline) == ""
+    assert "no network yet" in caplog.text.lower()
+    assert startup_host("", lambda: "192.168.1.5") == "192.168.1.5"
+    assert startup_host("10.0.0.9", offline) == "10.0.0.9"

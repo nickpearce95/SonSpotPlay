@@ -33,6 +33,20 @@ def detect_lan_ip(towards: str) -> str:
         return sock.getsockname()[0]
 
 
+def startup_host(configured: str, detect) -> str:
+    """The address speakers fetch the stream from, or "" if the box has no network yet
+    (at boot the bridge can start before DHCP finishes; it's worked out again before
+    each stream)."""
+    if configured:
+        return configured
+    try:
+        return detect()
+    except OSError as err:
+        LOG.warning("No network yet (%s); this box's address is worked out before the "
+                    "first stream", err)
+        return ""
+
+
 async def main_async(config_path: Path) -> None:
     cfg = load_config(config_path)
     setup_logging(cfg.bridge.log_level, cfg.bridge.log_file)
@@ -61,8 +75,9 @@ async def main_async(config_path: Path) -> None:
             )
             return detect_lan_ip(towards)
 
-        host = cfg.bridge.advertise_host or detect()
-        LOG.info("Speakers will fetch the stream from %s:%d", host, cfg.bridge.http_port)
+        host = startup_host(cfg.bridge.advertise_host, detect)
+        if host:
+            LOG.info("Speakers will fetch the stream from %s:%d", host, cfg.bridge.http_port)
 
         def stream_factory() -> LiveStream:
             return LiveStream(
