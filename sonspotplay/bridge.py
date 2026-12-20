@@ -37,6 +37,7 @@ STREAM_STATES = ("playing", "buffering")
 GRACE_AFTER_COMMAND = 8.0  # seconds to ignore speaker state right after we start/stop it
 VOLUME_GRACE = 2.5  # seconds to ignore speaker volume read-back after we set it
 MAX_RESTARTS = 3
+RETRY_STEP = 3.0  # seconds; failed starts retry after 3, 6, 9 s
 RESTART_WINDOW = 120.0
 TOPOLOGY_REFRESH = 300.0
 # while playing, re-read the group often enough to log regrouping as it happens
@@ -223,8 +224,12 @@ class Bridge:
         async with self._lock:
             want = self.active and self.status in STREAM_STATES
             if want and not self.streaming:
+                if self._retry_task is not None and not self._retry_task.done():
+                    return  # a retry is due; Soloist's other events must not skip its wait
                 await self._start_stream()
-            elif not want and self.streaming:
+            elif not want:
+                self._start_failures = 0  # the next press of play gets every attempt again
+            if not want and self.streaming:
                 LOG.info(
                     "Stopping: Spotify %s, status %s",
                     "still picked" if self.active else "picked another device", self.status,
@@ -292,7 +297,7 @@ class Bridge:
             self._start_failures = 0
             await self.soloist.pause()
             return
-        delay = 3.0 * self._start_failures
+        delay = RETRY_STEP * self._start_failures
         LOG.info("Retrying the stream in %.0fs (attempt %d of %d)",
                  delay, self._start_failures, MAX_RESTARTS)
         if self._retry_task is None or self._retry_task.done():
@@ -300,6 +305,8 @@ class Bridge:
 
     async def _retry_after(self, delay: float) -> None:
         await asyncio.sleep(delay)
+        # no longer pending: a failure in this attempt must be able to schedule the next
+        self._retry_task = None
         await self.reconcile()
 
     # ------------------------------------------------------------ speaker side

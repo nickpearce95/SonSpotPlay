@@ -2,6 +2,7 @@ import asyncio
 
 import pytest
 
+import sonspotplay.bridge as bridge_mod
 from sonspotplay.bridge import GRACE_AFTER_COMMAND, Bridge
 from sonspotplay.config import Config
 from sonspotplay.soloist import SoloistEvent, TrackInfo
@@ -245,7 +246,7 @@ def test_fixed_mode_pins_soloist_at_full_volume(run):
     run(go())
 
 
-def test_speaker_refusal_retries_then_gives_up(run):
+def test_speaker_refusal_records_the_error_and_schedules_a_retry(run):
     async def go():
         bridge, soloist, sonos, *_ = make()
         sonos.fail_play = True
@@ -253,11 +254,6 @@ def test_speaker_refusal_retries_then_gives_up(run):
         assert not bridge.streaming and "714" in bridge.last_error
         assert bridge._retry_task is not None
         bridge._retry_task.cancel()
-        for _ in range(3):
-            await bridge.reconcile()
-            if bridge._retry_task:
-                bridge._retry_task.cancel()
-        assert ("pause",) in soloist.calls
     run(go())
 
 
@@ -375,4 +371,73 @@ def test_not_signed_in_reply_is_not_recorded_as_a_problem(run):
         await bridge.on_soloist_event(ev("auth_state", logged_in=True, is_active=True))
         await bridge.on_soloist_event(ev("error", message="command requires authentication"))
         assert bridge.last_error == "soloist error: command requires authentication"
+    run(go())
+
+
+def test_failed_start_keeps_retrying_on_its_own_then_gives_up(run, monkeypatch):
+    # found in the speaker simulation: the retry task scheduled the next retry while
+    # it was itself still running, saw a "pending" task and scheduled nothing, so
+    # after one retry the bridge sat silent with Spotify still showing "playing"
+    monkeypatch.setattr(bridge_mod, "RETRY_STEP", 0.01)
+
+    async def go():
+        bridge, soloist, sonos, *_ = make()
+        sonos.fail_play = True
+        await bridge.on_soloist_event(ev("playback_state", status="playing", is_active=True))
+        for _ in range(100):
+            if ("pause",) in soloist.calls:
+                break
+            await asyncio.sleep(0.01)
+        plays = sum(1 for c in sonos.calls if c[0] == "play_stream")
+        assert plays == 1 + bridge_mod.MAX_RESTARTS
+        assert ("pause",) in soloist.calls
+    run(go())
+
+
+def test_speaker_back_during_retries_plays(run, monkeypatch):
+    monkeypatch.setattr(bridge_mod, "RETRY_STEP", 0.01)
+
+    async def go():
+        bridge, soloist, sonos, *_ = make()
+        sonos.fail_play = True
+        await bridge.on_soloist_event(ev("playback_state", status="playing", is_active=True))
+        await asyncio.sleep(0.015)
+        sonos.fail_play = False
+        for _ in range(100):
+            if bridge.streaming:
+                break
+            await asyncio.sleep(0.01)
+        assert bridge.streaming and ("pause",) not in soloist.calls
+    run(go())
+
+
+def test_soloist_events_do_not_skip_the_retry_back_off(run, monkeypatch):
+    # Soloist sends several events for one press of play; each used to start the
+    # stream again at once, burning every attempt within a second
+    monkeypatch.setattr(bridge_mod, "RETRY_STEP", 60.0)
+
+    async def go():
+        bridge, soloist, sonos, *_ = make()
+        sonos.fail_play = True
+        for e in (ev("auth_state", logged_in=True, is_active=True),
+                  ev("playback_state", status="playing", is_active=True),
+                  ev("volume_changed", volume=40),
+                  ev("track_changed", uri="spotify:track:1")):
+            await bridge.on_soloist_event(e)
+        assert sum(1 for c in sonos.calls if c[0] == "play_stream") == 1
+        assert ("pause",) not in soloist.calls
+        bridge._retry_task.cancel()
+    run(go())
+
+
+def test_pressing_play_again_starts_with_fresh_attempts(run, monkeypatch):
+    monkeypatch.setattr(bridge_mod, "RETRY_STEP", 60.0)
+
+    async def go():
+        bridge, soloist, sonos, *_ = make()
+        sonos.fail_play = True
+        await bridge.on_soloist_event(ev("playback_state", status="playing", is_active=True))
+        bridge._retry_task.cancel()
+        await bridge.on_soloist_event(ev("playback_state", status="paused", is_active=True))
+        assert bridge._start_failures == 0
     run(go())
