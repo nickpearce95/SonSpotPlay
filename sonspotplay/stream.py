@@ -59,7 +59,9 @@ def drain_fifo(path: str) -> int:
 
 def icy_block(title: str) -> bytes:
     """One ICY metadata block: length byte (x16) + padded ``StreamTitle='...';``."""
-    safe = title.replace("'", "’")
+    # shorten before formatting, so the closing "';" always survives (255 blocks of 16
+    # bytes is the ICY maximum; 1000 characters of UTF-8 fit comfortably)
+    safe = title.replace("'", "’")[:1000]
     payload = f"StreamTitle='{safe}';".encode("utf-8")[: 255 * 16]
     blocks = (len(payload) + 15) // 16
     return bytes([blocks]) + payload.ljust(blocks * 16, b"\0")
@@ -148,13 +150,20 @@ class LiveStream:
         dropped = await asyncio.to_thread(drain_fifo, self.fifo)
         if dropped:
             LOG.debug("Discarded %d stale bytes from the FIFO", dropped)
-        self._proc = await asyncio.create_subprocess_exec(
-            *encoder_command(self.encoder_kind, self.bitrate_kbps),
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        self._fd = os.open(self.fifo, os.O_RDONLY | os.O_NONBLOCK)
+        # open the FIFO first: if it's missing (PulseAudio restarting), no encoder is
+        # started, so a failed start leaves nothing running behind it
+        fd = os.open(self.fifo, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            self._proc = await asyncio.create_subprocess_exec(
+                *encoder_command(self.encoder_kind, self.bitrate_kbps),
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        except BaseException:
+            os.close(fd)
+            raise
+        self._fd = fd
         self.running = True
         self.started_at = time.monotonic()
         self._tasks = [

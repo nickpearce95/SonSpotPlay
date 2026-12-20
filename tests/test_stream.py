@@ -130,3 +130,23 @@ def test_stream_does_not_read_before_listener(tmp_path, run):
         os.close(writer)
 
     run(go())
+
+
+def test_icy_block_keeps_terminator_for_long_titles():
+    block = icy_block("x" * 5000)
+    assert block[0] * 16 == len(block) - 1
+    assert block[1:].rstrip(b"\0").endswith(b"';")
+
+
+def test_missing_fifo_starts_no_encoder(tmp_path, run, monkeypatch):
+    spawned = []
+
+    async def fake_exec(*args, **kwargs):
+        spawned.append(args)
+        raise AssertionError("encoder should not start")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    live = LiveStream(str(tmp_path / "missing.pcm"), "lame", 128, 1.0)
+    with pytest.raises(OSError):
+        run(live.start())
+    assert spawned == [] and not live.running

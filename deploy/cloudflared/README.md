@@ -17,6 +17,26 @@ Cloudflare's apt repository. Then:
 3. Zero Trust > Access > Applications: add a self-hosted application covering both
    hostnames, with a policy that allows only your email address (one-time PIN).
    Without this the status page would be public.
+4. Make cloudflared itself refuse anything Access didn't sign, so a later mistake
+   in the Access app fails closed:
+   - **Remote-managed tunnel** (the dashboard route): edit each published
+     application route, open *Additional application settings > Access*, turn on
+     *Protect with Access* and pick the application from step 3.
+   - **Locally managed tunnel**: add the `originRequest.access` block shown in
+     `config.yml.example`.
+5. Check it from a private browser window, or from any machine:
+
+   ```bash
+   curl -sI https://sonspotplay.<your-domain>/status.json | head -1
+   ```
+
+   It must answer with a redirect (302) to `<team-name>.cloudflareaccess.com`, never
+   `200`.
+
+As a last line of defence, the bridge refuses any request that came through the
+tunnel without Cloudflare Access's signature header (it logs `Blocked tunnelled
+request … without Cloudflare Access`). That only catches a missing Access app; the
+real check is step 4.
 
 ## On your laptop
 
@@ -40,7 +60,7 @@ journalctl -u sonspotplay -u soloist -n 200 --no-pager
 sudo sonspotplay-report               # one file with all logs; then scp it off
 curl -s localhost:8097/diagnostics.txt
 curl -s localhost:8097/status.json | python3 -m json.tool
-sudo soloist-update status            # build version and days left
+sudo soloist-update status            # build version, days left, update failures
 sudo soloist-update force|rollback    # new build / previous build
 sudo sonspotplay-switch spotconnect   # fallback engine if Soloist breaks
 ```

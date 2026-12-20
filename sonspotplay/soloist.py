@@ -105,12 +105,17 @@ def _as_dict(value: Any) -> dict:
 
 
 def _as_str(value: Any) -> str | None:
-    return value if isinstance(value, str) and value else None
+    """A non-empty string with control characters removed (a title with line breaks
+    would forge lines in the log and diagnostics), capped at a sane length."""
+    if not isinstance(value, str) or not value:
+        return None
+    clean = "".join(ch for ch in value if ch >= " " and not "\x7f" <= ch <= "\x9f")
+    return clean[:512] or None
 
 
 def _entity_name(value: Any) -> str | None:
     if isinstance(value, str):
-        return value or None
+        return _as_str(value)
     if isinstance(value, dict):
         return _as_str(value.get("name")) or _as_str(_as_dict(value.get("identity")).get("name"))
     return None

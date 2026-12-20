@@ -53,15 +53,15 @@ async def main_async(config_path: Path) -> None:
         except SonosError as err:
             LOG.warning("Speakers not found at startup (will keep trying): %s", err)
 
-        if cfg.bridge.advertise_host:
-            host = cfg.bridge.advertise_host
-        else:
+        def detect() -> str:
             # the local address on the route to the speakers (no packet is sent)
             towards = (
                 sonos.coordinator.host if sonos.coordinator
                 else cfg.sonos.seed_hosts[0] if cfg.sonos.seed_hosts else SSDP_ADDR[0]
             )
-            host = detect_lan_ip(towards)
+            return detect_lan_ip(towards)
+
+        host = cfg.bridge.advertise_host or detect()
         LOG.info("Speakers will fetch the stream from %s:%d", host, cfg.bridge.http_port)
 
         def stream_factory() -> LiveStream:
@@ -74,11 +74,15 @@ async def main_async(config_path: Path) -> None:
 
         bridge: Bridge
         soloist = SoloistClient(Path(cfg.soloist.data_dir), lambda e: bridge.on_soloist_event(e))
-        bridge = Bridge(cfg, soloist, sonos, stream_factory, sink_volume, host)
+        bridge = Bridge(
+            cfg, soloist, sonos, stream_factory, sink_volume, host,
+            detect_host=None if cfg.bridge.advertise_host else detect,
+        )
         soloist.on_connect = bridge.on_soloist_connected
         LOG.info("Settings: %s", config_summary(bridge))
 
-        runner = web.AppRunner(build_app(bridge), access_log=None)
+        # keepalive_timeout only limits idle time between requests, not a playing stream
+        runner = web.AppRunner(build_app(bridge), access_log=None, keepalive_timeout=30)
         await runner.setup()
         await web.TCPSite(runner, "0.0.0.0", cfg.bridge.http_port).start()
 
@@ -91,8 +95,21 @@ async def main_async(config_path: Path) -> None:
             asyncio.create_task(soloist.run(), name="soloist"),
             asyncio.create_task(bridge.poll_forever(), name="poll"),
         ]
+        crashed: list[str] = []
+
+        def on_task_done(task: asyncio.Task) -> None:
+            # these tasks run forever; if one ends, restart the whole service rather
+            # than keep serving a page for a bridge that no longer works
+            if stop.is_set() or task.cancelled():
+                return
+            _report_crash(task)
+            LOG.error("Task %s ended unexpectedly; exiting so systemd restarts the bridge",
+                      task.get_name())
+            crashed.append(task.get_name())
+            stop.set()
+
         for task in tasks:
-            task.add_done_callback(_report_crash)
+            task.add_done_callback(on_task_done)
         await stop.wait()
         LOG.info("Shutting down")
         await bridge.shutdown()
@@ -100,6 +117,8 @@ async def main_async(config_path: Path) -> None:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         await runner.cleanup()
+    if crashed:
+        raise SystemExit(1)
 
 
 def _report_crash(task: asyncio.Task) -> None:
@@ -108,10 +127,26 @@ def _report_crash(task: asyncio.Task) -> None:
                   exc_info=task.exception())
 
 
+def check_config(path: Path) -> int:
+    try:
+        load_config(path)
+    except (OSError, ValueError) as err:  # tomllib.TOMLDecodeError is a ValueError
+        print(f"config problem in {path}: {err}")
+        return 1
+    print(f"config OK: {path}")
+    return 0
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Spotify Soloist to Sonos bridge")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH)
+    parser.add_argument(
+        "--check-config", action="store_true",
+        help="check the config file and exit (0 = OK, 1 = problem)",
+    )
     args = parser.parse_args()
+    if args.check_config:
+        raise SystemExit(check_config(args.config))
     logging.basicConfig(level=logging.INFO, format=JOURNAL_FORMAT)
     try:
         asyncio.run(main_async(args.config))

@@ -48,6 +48,18 @@ rollback. It validates every download first: Spotify's CDN only, ELF type, an
 AVX-instruction check on CPUs without AVX, and a successful `--version` run as
 the unprivileged service user.
 
+When things go wrong it fails safe:
+
+- **Failed downloads back off.** It waits 15 minutes, doubling up to 6 hours, so
+  a build the box rejects can't turn into a download loop on the family's line.
+- **A build that still runs is never blocked.** If a replacement can't be
+  fetched, Soloist keeps starting on the build it has.
+- **A bad update rolls back.** After a nightly update, Soloist must reconnect to
+  the bridge within 2 minutes. If it doesn't, the previous build comes back and
+  the new one is remembered, so it isn't installed again.
+- **Problems show up.** `soloist-update status` and the health check report
+  repeated failures.
+
 Behaviour notes taken from [Music Assistant](https://github.com/music-assistant/server)'s
 Soloist integration (Apache-2.0): the WebSocket protocol, starting on
 `buffering`, and the volume compensation. The code here is a separate,
@@ -77,10 +89,11 @@ much smaller implementation.
    sudo apt install -y git
    git clone https://github.com/nickpearce95/SonSpotPlay.git
    cd SonSpotPlay
-   sudo ./provision/install.sh --accept-soloist-terms --cloudflared --spotconnect
+   sudo ./provision/install.sh --accept-soloist-terms --cloudflared
    ```
 
    Only pass `--accept-soloist-terms` once you have read Spotify's Soloist terms.
+   Add `--spotconnect` only if you want the fallback engine (see below).
 4. Set the room name (and, only if the speaker search doesn't work on your
    router, a speaker IP):
 
@@ -121,21 +134,31 @@ your config, key and consent.
 - **Logs in RAM** (journald volatile, 32 MB), except the bridge's own small log in
   `/var/log/sonspotplay`. Also zram swap, and the hardware watchdog
   (reboots if the system hangs).
-- **Unattended security updates**, rebooting at 04:30 only when needed.
+- **Unattended security updates**, rebooting at 04:30 only when needed. The
+  `cloudflared` package is included, so remote access doesn't age out.
+- **Network time** (`systemd-timesyncd`). The Soloist update waits for it, and
+  refuses to download while the clock is obviously unset.
 - **On a Wyse**: blacklists `dw_dmac` (it hangs reboots) and keeps GRUB on the
   removable EFI path.
 - **SSH**: keys only, applied only once an `authorized_keys` file exists.
+- **Safe code updates**: the new bridge code must import before it replaces the
+  running copy, which is kept in `/opt/sonspotplay/sonspotplay.prev`. The config
+  is checked before services restart.
 
 ## Remote access and monitoring
 
 - **Cloudflare Tunnel + Access** for SSH and the status page, with nothing opened
   on the router. See [deploy/cloudflared/README.md](deploy/cloudflared/README.md).
-- **Health check** every 5 minutes (`sonspotplay-health`). It checks that the
-  bridge and Soloist are connected, that the build has more than 14 days left, and
-  that the speakers answered in the last 15 minutes. Put a
+- **Health check** every 5 minutes (`sonspotplay-health`). It checks that:
+  - the bridge and Soloist are connected;
+  - the build has more than 14 days left, and updates aren't failing repeatedly;
+  - the speakers answered in the last 15 minutes;
+  - the disk isn't nearly full and the clock is synced.
+
+  The bridge's last error is included in the report. Put a
   [healthchecks.io](https://healthchecks.io) ping URL in
-  `/etc/sonspotplay/health.env` as `HC_URL=...` to get an email when it fails or
-  goes quiet.
+  `/etc/sonspotplay/health.env` (root-only) as `HC_URL=https://...` to get an
+  email when it fails or goes quiet.
 
 ## Day-to-day commands
 
@@ -157,8 +180,10 @@ sudo sonspotplay-switch soloist             # back to the main route
 If Soloist breaks (an expired build Spotify hasn't replaced, an API key problem),
 `sonspotplay-switch spotconnect` swaps to
 [SpotConnect](https://github.com/philippe44/SpotConnect)'s `spotupnp`. It is a
-community Spotify Connect to UPnP bridge, installed by `--spotconnect` but left
-disabled. It uses an unofficial client that Spotify sometimes refuses, so treat
+community Spotify Connect to UPnP bridge, installed by `--spotconnect` (or later
+with `sudo spotconnect-install`) but left disabled. The installer prints the
+download's SHA-256; pass it on later installs (`sudo spotconnect-install 0.21.4
+<sha256>`) and a changed release file is refused. It uses an unofficial client that Spotify sometimes refuses, so treat
 it as a stopgap. On first run it writes `/var/lib/spotconnect/spotupnp.xml`;
 edit that file to enable only the room you want.
 
@@ -177,6 +202,26 @@ The settings you might change:
 | `audio.bitrate_kbps` | MP3 bitrate (320 default) |
 | `bridge.log_level` | `INFO`, or `DEBUG` to add every speaker call and Soloist event to the journal |
 | `bridge.log_file` | Log kept across reboots (`/var/log/sonspotplay/bridge.log`); `""` turns it off |
+| `bridge.allowed_hosts` | Extra names the player page may be opened by (see below) |
+
+Check the file after editing it:
+
+```bash
+sudo PYTHONPATH=/opt/sonspotplay python3 -m sonspotplay --check-config
+```
+
+The installer runs the same check and won't restart anything if it fails. A
+mistake that slips through (say a speaker IP in quotes but not in a list) stops
+the bridge with a clear message in `journalctl -u sonspotplay`.
+
+### Opening the player page
+
+Open it by the box's IP address (`http://192.168.1.20:8097/`), by a one-word name
+(`http://sonspotplay:8097/`), or by a name ending in `.local`, `.lan`, `.home`,
+`.internal` or `.home.arpa`. Other names are refused with a 421 error. That
+stops a website from reaching the bridge through a DNS trick ("DNS rebinding").
+If your router gives the box another kind of name, add it to
+`bridge.allowed_hosts`.
 
 ### Finding the speakers
 
@@ -234,6 +279,14 @@ who's listening, how much they've fetched, and when audio last arrived.
   - Unconfirmed: whether `soloist setup-api-key` honours `--data-dir`. This setup
     passes the key on the command line instead, so it is visible in `/proc` to
     local users.
+- **Accepted risks for now** (hardening that needs a test on the real box):
+  - The bridge and Soloist run as the same user, so a flaw in the bridge's web
+    server would expose the API key and Spotify session.
+  - `cloudflared service install <token>` stores the tunnel token in a unit file
+    any local user can read.
+  - The systemd units could be sandboxed further (`systemd-analyze security`).
+  - There is no software watchdog for a hung bridge, although it does exit, and
+    get restarted, if one of its background tasks dies.
 
 ## Development
 

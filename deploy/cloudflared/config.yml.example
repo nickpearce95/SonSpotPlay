@@ -11,4 +11,11 @@ ingress:
   # Status page + /status.json: protect with the same Access policy
   - hostname: sonspotplay.example.com
     service: http://localhost:8097
+    # cloudflared rejects requests without a valid Access token for this app
+    originRequest:
+      access:
+        required: true
+        teamName: <team-name>
+        audTag:
+          - <access-application-aud-tag>
   - service: http_status:404

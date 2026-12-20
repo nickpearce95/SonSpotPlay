@@ -170,3 +170,120 @@ def test_diagnostics_report(tmp_path, run):
     assert "== Status" in text and "== Sonos speakers" in text
     assert "speaker check failed: test marker" in text
     assert "api_key" not in text.lower() and "api-key" not in text.lower()
+
+
+# --- hardening: DNS rebinding, Cloudflare Access tripwire, limits, headers ---
+
+def test_host_allowed_rules():
+    from sonspotplay.web import host_allowed
+
+    lan, extra = "192.168.1.50", frozenset({"music.example-router"})
+    assert host_allowed("192.168.1.10:8097", lan, extra)
+    assert host_allowed("[fe80::1]:8097", lan, extra)
+    assert host_allowed("sonspotplay:8097", lan, extra)
+    assert host_allowed("sonspotplay.lan", lan, extra)
+    assert host_allowed("sonspotplay.local:8097", lan, extra)
+    assert host_allowed("music.example-router:8097", lan, extra)
+    assert not host_allowed("rebind.attacker.example:8097", lan, extra)
+    assert not host_allowed("", lan, extra)
+    # requests from the box itself (cloudflared, health check) are always fine
+    assert host_allowed("sonspotplay.example.com", "127.0.0.1", extra)
+    assert host_allowed("sonspotplay.example.com", "::1", extra)
+
+
+def _lan_client_app(bridge):
+    """The app as a LAN device would see it: the test client connects from 127.0.0.1,
+    so pretend the peer is a LAN address."""
+    from aiohttp import web
+
+    @web.middleware
+    async def pretend_lan(request, handler):
+        return await handler(request.clone(remote="192.168.1.77"))
+
+    app = build_app(bridge)
+    app.middlewares.insert(0, pretend_lan)
+    return app
+
+
+def test_rebinding_host_is_refused_for_lan_clients(tmp_path, run):
+    bridge = FakeBridge(tmp_path / "m.json")
+
+    async def go():
+        async with TestClient(TestServer(_lan_client_app(bridge))) as client:
+            bad = {"Host": "rebind.attacker.example:8097"}
+            assert (await client.get("/diagnostics.txt", headers=bad)).status == 421
+            resp = await client.post(
+                "/api/control/pause", json={},
+                headers={**bad, "Origin": "http://rebind.attacker.example:8097"},
+            )
+            assert resp.status == 421 and bridge.calls == []
+            good = {"Host": "192.168.1.20:8097"}
+            assert (await client.get("/status.json", headers=good)).status == 200
+
+    run(go())
+
+
+def test_tunnel_requests_need_cloudflare_access(tmp_path, run):
+    bridge = FakeBridge(tmp_path / "m.json")
+
+    async def go():
+        async with TestClient(TestServer(build_app(bridge))) as client:
+            tunnel = {"Host": "sonspotplay.example.com", "Cf-Connecting-IP": "198.51.100.7"}
+            assert (await client.get("/status.json", headers=tunnel)).status == 403
+            signed = {**tunnel, "Cf-Access-Jwt-Assertion": "x"}
+            assert (await client.get("/status.json", headers=signed)).status == 200
+            assert (await client.get("/status.json")).status == 200  # local tools
+
+    run(go())
+
+
+def test_listener_cap(tmp_path, run):
+    from sonspotplay.web import MAX_LISTENERS
+
+    bridge = FakeBridge(tmp_path / "m.json")
+    for _ in range(MAX_LISTENERS):
+        bridge.stream.add_listener(False)
+
+    async def go():
+        async with TestClient(TestServer(build_app(bridge))) as client:
+            assert (await client.get("/stream/3.mp3")).status == 503
+
+    run(go())
+
+
+def test_security_headers_and_csp(tmp_path, run):
+    bridge = FakeBridge(tmp_path / "m.json")
+
+    async def go():
+        async with TestClient(TestServer(build_app(bridge))) as client:
+            page = await client.get("/")
+            assert "frame-ancestors 'none'" in page.headers["Content-Security-Policy"]
+            assert "googleapis" not in await page.text()
+            for path in ("/status.json", "/diagnostics.txt", "/nope"):
+                resp = await client.get(path)
+                assert resp.headers["X-Frame-Options"] == "DENY"
+                assert resp.headers["X-Content-Type-Options"] == "nosniff"
+                assert resp.headers["Referrer-Policy"] == "no-referrer"
+
+    run(go())
+
+
+def test_bad_volume_values_are_400(tmp_path, run):
+    bridge = FakeBridge(tmp_path / "m.json")
+
+    async def go():
+        async with TestClient(TestServer(build_app(bridge))) as client:
+            for body in ('{"volume": 1e999}', '{"volume": true}', '{"volume": "50"}',
+                         '{"volume": null}', "[]"):
+                resp = await client.post(
+                    "/api/volume", data=body, headers={"Content-Type": "application/json"}
+                )
+                assert resp.status == 400, body
+            ok = await client.post("/api/volume", json={"volume": 40.0})
+            assert ok.status == 200 and bridge.calls == [("volume", 40)]
+            big = await client.post(
+                "/api/volume", data="x" * 20000, headers={"Content-Type": "application/json"}
+            )
+            assert big.status == 413
+
+    run(go())

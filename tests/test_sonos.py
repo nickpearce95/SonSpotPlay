@@ -236,6 +236,8 @@ def test_network_search_against_a_local_fake_speaker(monkeypatch):
 
         def datagram_received(self, data, addr):
             if data.startswith(b"M-SEARCH") and b"ZonePlayer:1" in data:
+                # a real speaker names itself; one naming another host is ignored
+                self.transport.sendto(SSDP_REPLY.replace(b"10.0.0.23", b"127.0.0.1"), addr)
                 self.transport.sendto(SSDP_REPLY, addr)
                 self.transport.sendto(b"HTTP/1.1 200 OK\r\nST: upnp:rootdevice\r\n\r\n", addr)
 
@@ -250,4 +252,78 @@ def test_network_search_against_a_local_fake_speaker(monkeypatch):
         finally:
             transport.close()
 
-    assert asyncio.run(go()) == ["10.0.0.23"]
+    assert asyncio.run(go()) == ["127.0.0.1"]
+
+
+def test_lan_ip_accepts_only_local_addresses():
+    from sonspotplay.sonos import lan_ip
+
+    assert lan_ip("10.0.0.5") == "10.0.0.5"
+    assert lan_ip("192.168.1.20") == "192.168.1.20"
+    assert lan_ip("169.254.3.4") == "169.254.3.4"
+    assert lan_ip("8.8.8.8") is None
+    assert lan_ip("239.255.255.250") is None
+    assert lan_ip("0.0.0.0") is None
+    assert lan_ip("speaker.example") is None
+    assert lan_ip(None) is None
+
+
+def test_ssdp_reply_naming_a_public_or_named_host_is_ignored():
+    assert parse_ssdp_response(SSDP_REPLY.replace(b"10.0.0.23", b"8.8.4.4")) is None
+    assert parse_ssdp_response(SSDP_REPLY.replace(b"10.0.0.23", b"evil.example")) is None
+
+
+def test_topology_ignores_members_with_non_lan_locations():
+    xml = zgs_with().replace("10.0.0.23", "8.8.4.4")
+    assert "8.8.4.4" not in topology_hosts(xml)
+
+
+class _Reply:
+    def __init__(self, body: bytes, content_length=None):
+        self._body = body
+        self.content_length = content_length
+        self.charset = "utf-8"
+        self.content = self
+
+    async def iter_chunked(self, size):
+        for i in range(0, len(self._body), size):
+            yield self._body[i:i + size]
+
+
+def test_huge_speaker_reply_is_refused():
+    from sonspotplay.sonos import MAX_SOAP_BYTES, SonosError, _read_capped
+
+    with pytest.raises(SonosError, match="too large"):
+        asyncio.run(_read_capped(_Reply(b"x" * (MAX_SOAP_BYTES + 1)), "Play", "10.0.0.23"))
+    with pytest.raises(SonosError, match="too large"):
+        asyncio.run(_read_capped(_Reply(b"", content_length=MAX_SOAP_BYTES + 1), "Play", "h"))
+    assert asyncio.run(_read_capped(_Reply(b"<ok/>"), "Play", "h")) == "<ok/>"
+
+
+def test_unreadable_speaker_reply_becomes_sonos_error():
+    """A non-XML answer (a proxy page, a half-booted speaker) must not escape as ParseError."""
+    import aiohttp
+    from aiohttp import web
+
+    from sonspotplay.sonos import AVT, SonosError
+
+    async def go():
+        app = web.Application()
+        async def not_soap(_request):
+            return web.Response(text="<html>not soap")
+
+        app.router.add_post(AVT[0], not_soap)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        try:
+            async with aiohttp.ClientSession() as session:
+                ctl = SonosController(session, "Kitchen", [], port=port, discover=None)
+                with pytest.raises(SonosError, match="unreadable reply"):
+                    await ctl._call("127.0.0.1", AVT, "Play", InstanceID=0, Speed=1)
+        finally:
+            await runner.cleanup()
+
+    asyncio.run(go())

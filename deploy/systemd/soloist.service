@@ -14,6 +14,10 @@ LoadCredential=soloist-api-key:/etc/sonspotplay/soloist-api-key
 ExecStart=/usr/local/bin/soloist-run
 Restart=always
 RestartSec=10
+# back off to one try every 10 minutes when it keeps failing (an expired build with no
+# replacement yet), instead of retrying every 10 s all day
+RestartSteps=8
+RestartMaxDelaySec=10min
 TimeoutStopSec=10
 MemoryHigh=600M
 MemoryMax=800M

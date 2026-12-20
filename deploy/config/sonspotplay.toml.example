@@ -11,6 +11,11 @@ advertise_host = ""
 log_level = "INFO"
 # Kept across reboots (the journal is in RAM only); "" turns it off
 log_file = "/var/log/sonspotplay/bridge.log"
+# The player page opens by IP address, by a single-word name ("http://sonspotplay:8097")
+# or by a LAN-only name (.local, .lan, .home, .internal, .home.arpa). Any other name
+# is refused, so a website can't reach the bridge through DNS tricks. Add a name here
+# if your router gives the box a different one, e.g. ["sonspotplay.example-router"].
+allowed_hosts = []
 
 [sonos]
 # Room name exactly as in the Sonos app

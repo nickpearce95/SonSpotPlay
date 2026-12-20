@@ -336,3 +336,28 @@ def test_start_speaker_state_and_stop_reasons_are_logged(run, caplog):
     assert text.count("Speaker state PLAYING, playing our stream") == 1
     assert "Streaming 1: listeners 10.0.0.21 2.5 MB" in text
     assert "Stopping: Spotify picked another device" in text
+
+
+def test_stream_address_is_worked_out_again_for_each_stream(run, caplog):
+    async def go():
+        bridge, _, sonos, *_ = make()
+        addresses = iter(["10.0.0.9", "10.0.0.44"])
+        bridge.detect_host = lambda: next(addresses)
+        playing = dict(status="playing", is_active=True)
+        await bridge.on_soloist_event(ev("playback_state", **playing))
+        await bridge.on_soloist_event(ev("playback_state", status="paused", is_active=True))
+        await bridge.on_soloist_event(ev("playback_state", **playing))
+        urls = [c[1] for c in sonos.calls if c[0] == "play_stream"]
+        assert urls == ["http://10.0.0.9:8097/stream/1.mp3", "http://10.0.0.44:8097/stream/2.mp3"]
+
+        def offline():
+            raise OSError("network unreachable")
+
+        bridge.detect_host = offline  # keeps the last good address
+        await bridge.on_soloist_event(ev("playback_state", status="paused", is_active=True))
+        await bridge.on_soloist_event(ev("playback_state", **playing))
+        assert sonos.calls[-1] == ("play_stream", "http://10.0.0.44:8097/stream/3.mp3")
+
+    with caplog.at_level("WARNING"):
+        run(go())
+    assert "address changed from 10.0.0.9 to 10.0.0.44" in caplog.text

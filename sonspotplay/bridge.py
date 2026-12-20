@@ -78,6 +78,7 @@ class Bridge:
         set_sink_volume: Callable[[float], Awaitable[bool]],
         advertise_host: str,
         clock: Callable[[], float] = time.monotonic,
+        detect_host: Callable[[], str] | None = None,
     ) -> None:
         self.cfg = cfg
         self.soloist = soloist
@@ -85,6 +86,8 @@ class Bridge:
         self.stream_factory = stream_factory
         self.set_sink_volume = set_sink_volume
         self.advertise_host = advertise_host
+        # works out this box's LAN address again (None = fixed in the config)
+        self.detect_host = detect_host
         self.clock = clock
 
         self.active = False
@@ -115,6 +118,21 @@ class Bridge:
     def stream_url(self, generation: int | None = None) -> str:
         gen = self.generation if generation is None else generation
         return f"http://{self.advertise_host}:{self.cfg.bridge.http_port}/stream/{gen}.mp3"
+
+    def _refresh_advertise_host(self) -> None:
+        """The box's address can change (a new DHCP lease, another interface), so work it
+        out again before each stream instead of trusting the one found at startup."""
+        if self.detect_host is None:
+            return
+        try:
+            host = self.detect_host()
+        except OSError as err:
+            LOG.warning("Can't work out this box's address (%s); keeping %s", err,
+                        self.advertise_host)
+            return
+        if host and host != self.advertise_host:
+            LOG.warning("This box's address changed from %s to %s", self.advertise_host, host)
+            self.advertise_host = host
 
     def _error(self, message: str) -> None:
         LOG.warning(message)
@@ -221,6 +239,7 @@ class Bridge:
             await self._schedule_retry()
             return
         self.stream = stream
+        self._refresh_advertise_host()
         try:
             if self.cfg.sonos.volume_mode == "sync":
                 await self._adopt_speaker_volume()

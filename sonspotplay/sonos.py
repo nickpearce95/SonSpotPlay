@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import html
+import ipaddress
 import logging
 import socket
 import re
@@ -24,6 +25,21 @@ import aiohttp
 from .logs import duration
 
 LOG = logging.getLogger(__name__)
+
+# a speaker's reply is a few KB (the topology maybe 100 KB); refuse anything huge
+MAX_SOAP_BYTES = 2 * 1024 * 1024
+
+
+def lan_ip(host: str | None) -> str | None:
+    """Speakers report IP addresses on the local network; refuse anything else (names,
+    public or multicast addresses), so a fake reply can't point the bridge elsewhere."""
+    try:
+        ip = ipaddress.ip_address(host or "")
+    except ValueError:
+        return None
+    if ip.is_multicast or ip.is_unspecified or not (ip.is_private or ip.is_link_local):
+        return None
+    return str(ip)
 
 AVT = ("/MediaRenderer/AVTransport/Control", "urn:schemas-upnp-org:service:AVTransport:1")
 GRC = (
@@ -134,7 +150,7 @@ def find_coordinator(zone_group_state_xml: str, room: str) -> Coordinator | None
         coord_uuid = group.get("Coordinator", "")
         for member in members:
             if member.get("UUID") == coord_uuid:
-                host = urlparse(member.get("Location", "")).hostname
+                host = lan_ip(urlparse(member.get("Location", "")).hostname)
                 if host:
                     return Coordinator(host=host, uuid=coord_uuid, room=member.get("ZoneName", ""))
     return None
@@ -179,7 +195,7 @@ def household(zone_group_state_xml: str) -> tuple[dict[str, Speaker], list[str]]
             speakers[uuid] = Speaker(
                 uuid=uuid,
                 room=member.get("ZoneName", "?"),
-                host=urlparse(member.get("Location", "")).hostname or "?",
+                host=lan_ip(urlparse(member.get("Location", "")).hostname) or "?",
                 group=group.get("ID", ""),
                 coordinator=uuid == coord,
                 hidden=member.get("Invisible") == "1" or member.tag == "Satellite",
@@ -224,7 +240,7 @@ def parse_ssdp_response(data: bytes) -> str | None:
             headers[key.strip().lower()] = value.strip()
     if headers.get("st", "").lower() != SONOS_ST.lower():
         return None
-    return urlparse(headers.get("location", "")).hostname
+    return lan_ip(urlparse(headers.get("location", "")).hostname)
 
 
 class _SsdpCollector(asyncio.DatagramProtocol):
@@ -233,8 +249,11 @@ class _SsdpCollector(asyncio.DatagramProtocol):
 
     def datagram_received(self, data: bytes, addr) -> None:
         host = parse_ssdp_response(data)
-        if host:
+        # a real speaker reports its own address; a reply naming another host is fake
+        if host and host == addr[0]:
             self.hosts[host] = None
+        elif host:
+            LOG.warning("Ignored a speaker search reply from %s naming %s", addr[0], host)
 
     def error_received(self, exc: Exception) -> None:
         LOG.debug("SSDP error: %s", exc)
@@ -273,8 +292,21 @@ async def discover_speakers(timeout: float = 2.0) -> list[str]:
 def topology_hosts(zone_group_state_xml: str) -> list[str]:
     """Every speaker IP in the household's topology (to fall back on if one moves)."""
     root = ET.fromstring(zone_group_state_xml)
-    hosts = (urlparse(m.get("Location", "")).hostname for m in root.iter("ZoneGroupMember"))
+    hosts = (lan_ip(urlparse(m.get("Location", "")).hostname)
+             for m in root.iter("ZoneGroupMember"))
     return list(dict.fromkeys(h for h in hosts if h))
+
+
+async def _read_capped(resp: aiohttp.ClientResponse, action: str, host: str) -> str:
+    if (resp.content_length or 0) > MAX_SOAP_BYTES:
+        raise SonosError(f"{action} reply from {host} too large")
+    chunks, size = [], 0
+    async for chunk in resp.content.iter_chunked(65536):
+        size += len(chunk)
+        if size > MAX_SOAP_BYTES:
+            raise SonosError(f"{action} reply from {host} too large")
+        chunks.append(chunk)
+    return b"".join(chunks).decode(resp.charset or "utf-8", errors="replace")
 
 
 class SonosController:
@@ -317,7 +349,7 @@ class SonosController:
                 headers=headers,
                 timeout=aiohttp.ClientTimeout(total=6),
             ) as resp:
-                text = await resp.text()
+                text = await _read_capped(resp, action, host)
         except (aiohttp.ClientError, TimeoutError, OSError) as err:
             self._failed()
             reason = str(err) or type(err).__name__
@@ -330,6 +362,10 @@ class SonosController:
             self._answered()
             LOG.debug("%s on %s refused in %.2fs: %s", action, host, took, err)
             raise SonosError(f"{action} on {host}: {err}") from err
+        except ET.ParseError as err:
+            # something answered, but not with SOAP (a half-booted speaker, a proxy page)
+            self._answered()
+            raise SonosError(f"{action} on {host}: unreadable reply") from err
         self._answered()
         if took > SLOW_CALL:
             LOG.warning("Slow reply: %s on %s took %.1fs", action, host, took)

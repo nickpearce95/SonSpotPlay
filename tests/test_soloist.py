@@ -97,3 +97,13 @@ def test_client_waits_for_endpoint(tmp_path, run):
         assert not await client.pause()  # not connected: refuses quietly
 
     run(scenario())
+
+
+def test_parse_track_strips_control_characters():
+    item = {"decorations": {"identity": {"name": "Fake\nline\x1b[31m red\x85"},
+                            "creators": [{"entity": {"decorations": {"identity": {
+                                "name": "A\r\nB"}}}}]}}
+    t = parse_track(item)
+    assert t.title == "Fakeline[31m red" and t.artist == "AB"
+    assert parse_track({"decorations": {"identity": {"name": "\n\t"}}}).title is None
+    assert len(parse_track({"decorations": {"identity": {"name": "y" * 2000}}}).title) == 512

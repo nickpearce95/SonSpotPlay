@@ -2,10 +2,11 @@
 # Collect everything needed to troubleshoot into one file to copy off the box.
 #   sudo sonspotplay-report              # last 24 hours
 #   sudo sonspotplay-report --hours 72
-# Writes /tmp/sonspotplay-report-<date>.txt (readable by root only) and prints its path.
+# Writes /tmp/sonspotplay-report.XXXXXX/report-<date>.txt, readable only by you (the
+# sudo user), and prints its path.
 # Includes: service logs, the bridge's own diagnostics and log file, which speakers
-# answer from this box, and system/network basics. The Soloist API key is redacted
-# if it appears anywhere.
+# answer from this box, and system/network basics. Secrets are redacted if they appear:
+# the Soloist API key, the health-check URL and the Cloudflare tunnel token.
 set -u
 
 HOURS=24
@@ -18,12 +19,15 @@ if [ "$(id -u)" -ne 0 ]; then
     exit 1
 fi
 
+umask 077
 STAMP=$(date +%Y%m%d-%H%M)
-OUT="/tmp/sonspotplay-report-$STAMP.txt"
+# a fresh private directory, never a predictable path in /tmp
+DIR=$(mktemp -d /tmp/sonspotplay-report.XXXXXX) || { echo "cannot create a temp dir" >&2; exit 1; }
+OUT="$DIR/report-$STAMP.txt"
 TMP="$OUT.partial"
 KEY_FILE=/etc/sonspotplay/soloist-api-key
+HEALTH_ENV=/etc/sonspotplay/health.env
 BRIDGE=http://127.0.0.1:8097
-umask 077
 
 section() { printf '\n===== %s\n' "$1"; }
 run() { section "$*"; "$@" 2>&1 || true; }
@@ -78,19 +82,49 @@ run() { section "$*"; "$@" 2>&1 || true; }
     done
 } > "$TMP" 2>&1
 
-# Redact the API key without putting it on a command line (where /proc would show it)
-if [ -s "$KEY_FILE" ]; then
-    python3 - "$KEY_FILE" "$TMP" <<'PY'
-import sys
-key = open(sys.argv[1], encoding="utf-8").read().strip()
-path = sys.argv[2]
-text = open(path, encoding="utf-8", errors="replace").read()
-if key and len(key) >= 8:
-    text = text.replace(key, "[REDACTED API KEY]")
+# Redact secrets without ever putting them on a command line (where /proc shows them)
+python3 - "$KEY_FILE" "$HEALTH_ENV" "$TMP" <<'PY'
+import re, subprocess, sys
+
+key_file, health_env, path = sys.argv[1:4]
+secrets = {}
+
+def read(p):
+    try:
+        return open(p, encoding="utf-8", errors="replace").read()
+    except OSError:
+        return ""
+
+key = read(key_file).strip()
+if len(key) >= 8:
+    secrets[key] = "[REDACTED API KEY]"
+for line in read(health_env).splitlines():
+    name, _, value = line.partition("=")
+    value = value.strip().strip('"').strip("'")
+    if name.strip() == "HC_URL" and len(value) >= 8:
+        secrets[value] = "[REDACTED HEALTH URL]"
+try:
+    unit = subprocess.run(["systemctl", "cat", "cloudflared"], capture_output=True,
+                          text=True, timeout=10).stdout
+except (OSError, subprocess.SubprocessError):
+    unit = ""
+for env_file in re.findall(r"EnvironmentFile=-?(\S+)", unit):
+    unit += "\n" + read(env_file)
+for token in re.findall(r"(?:--token[ =]|TUNNEL_TOKEN=)[\"']?([A-Za-z0-9+/=_-]{20,})", unit):
+    secrets[token] = "[REDACTED TUNNEL TOKEN]"
+
+text = read(path)
+for secret, label in secrets.items():
+    text = text.replace(secret, label)
+# anything else that looks like a tunnel token on a command line
+text = re.sub(r"(--token[ =])\S+", r"\1[REDACTED]", text)
 open(path, "w", encoding="utf-8").write(text)
 PY
-fi
 
 mv "$TMP" "$OUT"
+# hand it to the person who ran sudo, so scp works without root
+if [ -n "${SUDO_UID:-}" ]; then
+    chown "$SUDO_UID:${SUDO_GID:-$SUDO_UID}" "$DIR" "$OUT"
+fi
 echo "Report written to $OUT ($(wc -c < "$OUT") bytes)"
 echo "Copy it off with:  scp sonspotplay:$OUT ."

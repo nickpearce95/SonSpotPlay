@@ -12,15 +12,23 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
 import urllib.request
 
 STATUS_URL = os.environ.get("STATUS_URL", "http://127.0.0.1:8097/status.json")
-ENV_FILE = "/etc/sonspotplay/health.env"
+# the unit passes the root-only file in as a systemd credential
+ENV_FILE = os.path.join(os.environ.get("CREDENTIALS_DIRECTORY", "/etc/sonspotplay"), "health.env")
+UPDATE_STATE = os.environ.get("SOLOIST_STATE", "/opt/soloist/update-state.json")
 MIN_DAYS = float(os.environ.get("MIN_DAYS", "14"))
 SONOS_STALE_S = 15 * 60
+MIN_FREE_BYTES = 300 * 1024 * 1024
+MIN_FREE_FRACTION = 0.05
+# give network time a while to sync after a boot before complaining
+NTP_GRACE_S = 30 * 60
+UPDATE_FAILURES_WARN = 3
 
 
 def load_env(path: str) -> dict[str, str]:
@@ -63,21 +71,79 @@ def check(status: dict | None) -> list[str]:
     return problems
 
 
+def uptime_s() -> float:
+    try:
+        with open("/proc/uptime", encoding="ascii") as fh:
+            return float(fh.read().split()[0])
+    except (OSError, ValueError, IndexError):
+        return 0.0
+
+
+def ntp_synced() -> bool | None:
+    """None if it can't be told (no timedatectl)."""
+    try:
+        out = subprocess.run(
+            ["timedatectl", "show", "-p", "NTPSynchronized", "--value"],
+            capture_output=True, text=True, timeout=10, check=False,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return {"yes": True, "no": False}.get(out)
+
+
+def read_update_state(path: str = UPDATE_STATE) -> dict:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def system_problems(
+    disk=lambda: shutil.disk_usage("/"),
+    synced=ntp_synced,
+    uptime=uptime_s,
+    update_state=read_update_state,
+) -> list[str]:
+    problems: list[str] = []
+    try:
+        usage = disk()
+        if usage.free < MIN_FREE_BYTES or usage.free < usage.total * MIN_FREE_FRACTION:
+            problems.append(f"disk nearly full ({usage.free // (1024 * 1024)} MB free)")
+    except OSError:
+        pass
+    if uptime() > NTP_GRACE_S and synced() is False:
+        problems.append("clock not synced to network time")
+    state = update_state()
+    failures = state.get("failures", 0)
+    if isinstance(failures, int) and failures >= UPDATE_FAILURES_WARN:
+        problems.append(
+            f"Soloist update failed {failures} times in a row: {state.get('last_error', '?')}"
+        )
+    return problems
+
+
 def main() -> int:
     env = load_env(ENV_FILE)
     hc_url = os.environ.get("HC_URL") or env.get("HC_URL")
+    if hc_url and not hc_url.startswith("https://"):
+        print("ignoring HC_URL: it must start with https://", file=sys.stderr)
+        hc_url = None
     try:
         with urllib.request.urlopen(STATUS_URL, timeout=5) as resp:
             status = json.load(resp)
     except (OSError, ValueError):
         status = None
-    problems = check(status)
+    problems = check(status) + system_problems()
     for unit in ("sonspotplay-pulse.service", "soloist.service", "sonspotplay.service"):
         if not unit_active(unit):
             problems.append(f"{unit} not running")
     summary = "; ".join(problems) if problems else "ok"
     if status:
         summary += f" | status={status.get('status')} active={status.get('active')}"
+        if status.get("last_error"):
+            summary += f" | last error: {status['last_error']}"
     print(summary)
     if hc_url:
         url = hc_url.rstrip("/") + ("/fail" if problems else "")

@@ -35,7 +35,7 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get update -q
 apt-get install -y -q --no-install-recommends \
     python3 python3-aiohttp pulseaudio pulseaudio-utils lame binutils \
-    curl ca-certificates unattended-upgrades zram-tools openssh-server
+    curl ca-certificates unattended-upgrades zram-tools openssh-server systemd-timesyncd
 # nobody logs in to a desktop here: stop per-user PulseAudio from ever starting
 systemctl --global mask pulseaudio.service pulseaudio.socket >/dev/null 2>&1 || true
 
@@ -47,9 +47,24 @@ install -d -o sonspotplay -g sonspotplay -m 0750 /var/lib/sonspotplay
 
 step "Code and tools"
 install -d -m 0755 /opt/sonspotplay
-rm -rf /opt/sonspotplay/sonspotplay
-cp -R "$REPO/sonspotplay" /opt/sonspotplay/
-find /opt/sonspotplay -name '__pycache__' -prune -exec rm -rf {} +
+# stage the new code and check it imports before replacing what's running; the old
+# copy stays as sonspotplay.prev for a one-line rollback
+STAGE=/opt/sonspotplay/.staging
+rm -rf "$STAGE"
+install -d -m 0755 "$STAGE"
+cp -R "$REPO/sonspotplay" "$STAGE/"
+find "$STAGE" -name '__pycache__' -prune -exec rm -rf {} +
+if ! PYTHONPATH="$STAGE" python3 -c 'import sonspotplay.__main__'; then
+    rm -rf "$STAGE"
+    echo "The new bridge code doesn't import; nothing was changed." >&2
+    exit 1
+fi
+if [ -d /opt/sonspotplay/sonspotplay ]; then
+    rm -rf /opt/sonspotplay/sonspotplay.prev
+    mv /opt/sonspotplay/sonspotplay /opt/sonspotplay/sonspotplay.prev
+fi
+mv "$STAGE/sonspotplay" /opt/sonspotplay/sonspotplay
+rmdir "$STAGE"
 chmod -R a+rX,go-w /opt/sonspotplay
 for tool in soloist-update soloist-run sonspotplay-health sonspotplay-switch \
             spotconnect-install sonspotplay-set-api-key sonspotplay-report; do
@@ -66,7 +81,9 @@ else
     NEED_CONFIG=0
 fi
 [ -f /etc/sonspotplay/health.env ] || printf '# HC_URL=https://hc-ping.com/<uuid>\n' > /etc/sonspotplay/health.env
-chmod 0644 /etc/sonspotplay/health.env
+# the ping URL is a secret (anyone with it can fake an "all fine"); the health unit
+# gets it through LoadCredential=, so only root needs to read the file
+chmod 0600 /etc/sonspotplay/health.env
 
 if [ "$ACCEPT_TERMS" -eq 1 ]; then
     date -u +"accepted %Y-%m-%dT%H:%M:%SZ" > /etc/sonspotplay/soloist-consent
@@ -144,6 +161,14 @@ if [ ! -s /etc/sonspotplay/soloist-api-key ]; then
     echo "No Soloist API key yet. Create one (see README), then: sudo sonspotplay-set-api-key"
 fi
 
+step "Check the config"
+if ! PYTHONPATH=/opt/sonspotplay python3 -m sonspotplay --check-config \
+        --config /etc/sonspotplay/sonspotplay.toml; then
+    echo "Fix /etc/sonspotplay/sonspotplay.toml, then re-run this installer." >&2
+    echo "The previous bridge code is in /opt/sonspotplay/sonspotplay.prev if needed." >&2
+    exit 1
+fi
+
 step "Enable services"
 systemctl enable sonspotplay-pulse.service soloist.service sonspotplay.service \
     soloist-update.timer sonspotplay-health.timer >/dev/null
@@ -156,4 +181,7 @@ fi
 systemctl start soloist-update.timer sonspotplay-health.timer
 echo
 /usr/local/bin/sonspotplay-switch status
+if [ -d /opt/sonspotplay/sonspotplay.prev ]; then
+    echo "To undo this code update: sudo sh -c 'rm -rf /opt/sonspotplay/sonspotplay && mv /opt/sonspotplay/sonspotplay.prev /opt/sonspotplay/sonspotplay && systemctl restart sonspotplay'"
+fi
 echo "Done."

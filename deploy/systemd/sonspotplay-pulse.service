@@ -15,6 +15,8 @@ ExecStart=/usr/bin/pulseaudio --daemonize=no -n --exit-idle-time=-1 --use-pid-fi
     --file=/etc/sonspotplay/pulse/sonspotplay.pa
 Restart=always
 RestartSec=3
+RestartSteps=6
+RestartMaxDelaySec=2min
 StartLimitIntervalSec=0
 MemoryMax=96M
 NoNewPrivileges=yes

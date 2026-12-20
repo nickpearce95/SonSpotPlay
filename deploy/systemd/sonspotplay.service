@@ -13,6 +13,11 @@ Environment=PYTHONUNBUFFERED=1
 ExecStart=/usr/bin/python3 -m sonspotplay --config /etc/sonspotplay/sonspotplay.toml
 Restart=always
 RestartSec=3
+# a persistent fault (a bad config edit) slows to one try every 2 minutes, so it
+# doesn't flood the RAM journal and push out the lines that explain it
+RestartSteps=6
+RestartMaxDelaySec=2min
+LimitNOFILE=4096
 TimeoutStopSec=10
 MemoryMax=192M
 NoNewPrivileges=yes

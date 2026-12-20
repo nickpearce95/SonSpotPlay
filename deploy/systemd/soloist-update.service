@@ -1,7 +1,8 @@
 [Unit]
 Description=Refresh the Spotify Soloist build before it expires
-Wants=network-online.target
-After=network-online.target
+Wants=network-online.target time-sync.target
+# a clock that isn't set yet breaks TLS and the expiry maths
+After=network-online.target time-sync.target
 
 [Service]
 Type=oneshot

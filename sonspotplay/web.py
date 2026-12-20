@@ -3,8 +3,10 @@ controls, and a plain-text diagnostics report for troubleshooting."""
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
+import math
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -21,6 +23,56 @@ if TYPE_CHECKING:
 LOG = logging.getLogger(__name__)
 STARTED = time.time()
 STATIC = Path(__file__).with_name("static")
+
+# names that public DNS can never answer, so a web page can't rebind them to the box
+LAN_SUFFIXES = (".local", ".lan", ".home", ".internal", ".home.arpa", ".localdomain")
+# a speaker, a second room, a check from a laptop; more than this is not a real use
+MAX_LISTENERS = 4
+# the controls only ever send a tiny JSON body
+MAX_BODY = 16 * 1024
+INDEX_CSP = (
+    "default-src 'self'; img-src 'self' https: data:; style-src 'self'; font-src 'self'; "
+    "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+)
+
+
+def is_loopback(remote: str | None) -> bool:
+    try:
+        return remote is not None and ipaddress.ip_address(remote).is_loopback
+    except ValueError:
+        return False
+
+
+def host_allowed(host_header: str, remote: str | None, extra: frozenset[str]) -> bool:
+    """Refuse DNS-rebinding requests: a browser on the LAN must use an IP address, a
+    single-label name or a LAN-only name. Requests from the box itself (cloudflared,
+    the health check) are always fine; no browser runs on the box."""
+    if is_loopback(remote):
+        return True
+    try:
+        name = (urlsplit("//" + host_header).hostname or "").rstrip(".").lower()
+    except ValueError:
+        return False
+    if not name:
+        return False
+    try:
+        ipaddress.ip_address(name)
+        return True
+    except ValueError:
+        pass
+    return "." not in name or name.endswith(LAN_SUFFIXES) or name in extra
+
+
+def via_tunnel_without_access(request: web.Request) -> bool:
+    """A request cloudflared forwarded (Cloudflare adds Cf-Connecting-IP) that Cloudflare
+    Access didn't sign. That means the Access app is missing or doesn't cover this
+    hostname, so the page would be open to the internet. This is a tripwire, not a
+    signature check: cloudflared's own Access check is the real lock."""
+    return (
+        is_loopback(request.remote)
+        and "Cf-Connecting-IP" in request.headers
+        and "Cf-Access-Jwt-Assertion" not in request.headers
+    )
 
 
 def same_origin_json(request: web.Request) -> bool:
@@ -91,7 +143,35 @@ def diagnostics_text(bridge: Bridge) -> str:
 
 
 def build_app(bridge: Bridge) -> web.Application:
-    app = web.Application()
+    extra = frozenset(
+        h.strip().rstrip(".").lower()
+        for h in [*bridge.cfg.bridge.allowed_hosts, bridge.cfg.bridge.advertise_host]
+        if isinstance(h, str) and h.strip()
+    )
+
+    @web.middleware
+    async def guard(request: web.Request, handler):
+        if via_tunnel_without_access(request):
+            LOG.warning(
+                "Blocked tunnelled request to %s without Cloudflare Access (check the "
+                "Access app covers this hostname)", request.path,
+            )
+            raise web.HTTPForbidden()
+        if not host_allowed(request.host, request.remote, extra):
+            LOG.warning(
+                "Blocked %s for host %r from %s (add it to bridge.allowed_hosts if it's yours)",
+                request.path, request.host, request.remote,
+            )
+            raise web.HTTPMisdirectedRequest()
+        return await handler(request)
+
+    async def security_headers(_request: web.Request, response: web.StreamResponse) -> None:
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+
+    app = web.Application(middlewares=[guard], client_max_size=MAX_BODY)
+    app.on_response_prepare.append(security_headers)
 
     def who(host: str | None) -> str:
         finder = getattr(getattr(bridge, "sonos", None), "room_for_host", None)
@@ -109,6 +189,12 @@ def build_app(bridge: Bridge) -> web.Application:
                 else "nothing is streaming",
             )
             raise web.HTTPNotFound()
+        if request.method == "GET" and len(live.listeners) >= MAX_LISTENERS:
+            LOG.warning(
+                "Refused stream %s to %s: already %d listeners", gen, who(request.remote),
+                len(live.listeners),
+            )
+            raise web.HTTPServiceUnavailable()
         icy = request.headers.get("Icy-MetaData") == "1"
         headers = {
             "Content-Type": "audio/mpeg",
@@ -159,7 +245,10 @@ def build_app(bridge: Bridge) -> web.Application:
         return web.json_response(data)
 
     async def index(_request: web.Request) -> web.FileResponse:
-        return web.FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-cache"})
+        return web.FileResponse(
+            STATIC / "index.html",
+            headers={"Cache-Control": "no-cache", "Content-Security-Policy": INDEX_CSP},
+        )
 
     def forbidden(request: web.Request) -> web.HTTPForbidden:
         LOG.warning(
@@ -185,9 +274,12 @@ def build_app(bridge: Bridge) -> web.Application:
         if not same_origin_json(request):
             raise forbidden(request)
         try:
-            value = int((await request.json())["volume"])
+            raw = (await request.json())["volume"]
         except (ValueError, KeyError, TypeError) as exc:
             raise web.HTTPBadRequest() from exc
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw):
+            raise web.HTTPBadRequest()
+        value = int(raw)
         ok = await bridge.set_volume_from_web(value)
         LOG.info(
             "Page volume %d from %s: %s", value, request.remote,

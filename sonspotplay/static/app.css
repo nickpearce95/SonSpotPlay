@@ -1,5 +1,5 @@
 /* SonSpotPlay player page. Black ground, white type, colour only from the album art
-   (blurred behind the player) and from warnings. One family: Figtree. */
+   (blurred behind the player) and from warnings. System fonts only, so the page loads nothing from other sites. */
 
 :root {
   --bg: #000000;
@@ -11,7 +11,7 @@
   --warn: #f5b544;
   --bad: #ff6b5e;
 
-  --font: "Figtree", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
   --t-small: 0.8125rem;  /* 13 */
   --t-body: 0.9375rem;   /* 15 */
   --t-lead: 1.0625rem;   /* 17 */
