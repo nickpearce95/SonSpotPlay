@@ -2,6 +2,9 @@
 Description=Spotify Soloist (official Spotify Connect daemon)
 Wants=network-online.target sonspotplay-pulse.service
 After=network-online.target sonspotplay-pulse.service
+# restart with PulseAudio (crash included): otherwise Soloist keeps a dead audio
+# connection and the stream stays silent
+PartOf=sonspotplay-pulse.service
 # keep retrying forever: an unattended box must recover on its own
 StartLimitIntervalSec=0
 

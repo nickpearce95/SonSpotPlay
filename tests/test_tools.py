@@ -300,3 +300,8 @@ def test_start_limit_settings_are_in_the_unit_section():
                 section = line
             elif line.startswith("StartLimit"):
                 assert section == "[Unit]", unit.name
+
+
+def test_soloist_restarts_with_its_pulseaudio():
+    unit = (TOOLS.parent / "deploy/systemd/soloist.service").read_text()
+    assert "PartOf=sonspotplay-pulse.service" in unit
