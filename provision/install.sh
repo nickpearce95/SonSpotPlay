@@ -54,7 +54,7 @@ rm -rf "$STAGE"
 install -d -m 0755 "$STAGE"
 cp -R "$REPO/sonspotplay" "$STAGE/"
 find "$STAGE" -name '__pycache__' -prune -exec rm -rf {} +
-if ! PYTHONPATH="$STAGE" python3 -c 'import sonspotplay.__main__'; then
+if ! PYTHONPATH="$STAGE" python3 -P -c 'import sonspotplay.__main__'; then
     rm -rf "$STAGE"
     echo "The new bridge code doesn't import; nothing was changed." >&2
     exit 1
@@ -162,7 +162,7 @@ if [ ! -s /etc/sonspotplay/soloist-api-key ]; then
 fi
 
 step "Check the config"
-if ! PYTHONPATH=/opt/sonspotplay python3 -m sonspotplay --check-config \
+if ! PYTHONPATH=/opt/sonspotplay python3 -P -m sonspotplay --check-config \
         --config /etc/sonspotplay/sonspotplay.toml; then
     echo "Fix /etc/sonspotplay/sonspotplay.toml, then re-run this installer." >&2
     echo "The previous bridge code is in /opt/sonspotplay/sonspotplay.prev if needed." >&2

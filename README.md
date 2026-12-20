@@ -207,7 +207,7 @@ The settings you might change:
 Check the file after editing it:
 
 ```bash
-sudo PYTHONPATH=/opt/sonspotplay python3 -m sonspotplay --check-config
+sudo PYTHONPATH=/opt/sonspotplay python3 -P -m sonspotplay --check-config
 ```
 
 The installer runs the same check and won't restart anything if it fails. A
