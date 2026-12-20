@@ -28,6 +28,15 @@ CHANNELS = 2
 IN_BYTES_PER_FRAME = 4 * CHANNELS  # s32le
 IN_BYTES_PER_SEC = RATE * IN_BYTES_PER_FRAME
 READ_CHUNK = IN_BYTES_PER_FRAME * 1024  # ~23 ms
+# With no audio for this long (Spotify buffering), feed silence in real time so the
+# speaker's connection never starves; the bridge's stall watchdog still counts only
+# real audio (last_pcm_at), so a long outage restarts the stream as before.
+SILENCE_AFTER = 0.5
+SILENCE_STEP = IN_BYTES_PER_FRAME * 4410  # 100 ms
+# Never fall more than this far behind the real-time schedule: Pulse's pipe sink has
+# no clock of its own, so "catching up" after a gap would make Soloist play fast and
+# burst audio at the speaker.
+MAX_LATE = 0.25
 ICY_METAINT = 16000
 
 
@@ -234,23 +243,55 @@ class LiveStream:
         await self._has_listener.wait()
         sent = 0
         t0 = time.monotonic()
+        silence = bytes(SILENCE_STEP // 2)  # s16le after conversion
+        filling = False
         while self.running:
             data = await self._read_fifo()
+            now = time.monotonic()
             if not data:
-                # writer side not open yet (pulse restarting) or spurious wakeup
-                await asyncio.sleep(0.05)
+                # writer side not open yet (pulse restarting), spurious wakeup, or
+                # Soloist buffering: after a short wait, keep the speaker fed
+                if self.last_pcm_at is not None and now - self.last_pcm_at > SILENCE_AFTER:
+                    if not filling:
+                        LOG.info("No audio from Soloist for %.1fs; sending silence",
+                                 now - self.last_pcm_at)
+                        filling = True
+                    # silence goes out at real-time pace only (never into the burst
+                    # allowance), so a gap adds no delay once real audio returns
+                    behind = (now - t0) - sent / IN_BYTES_PER_SEC
+                    if behind > MAX_LATE:
+                        t0 += behind - MAX_LATE
+                        behind = MAX_LATE
+                    if behind > -SILENCE_STEP / IN_BYTES_PER_SEC:
+                        stdin.write(silence)
+                        await stdin.drain()
+                        sent += SILENCE_STEP
+                    else:
+                        await asyncio.sleep(0.05)
+                else:
+                    await asyncio.sleep(0.05)
                 continue
             if self.last_pcm_at is None:
                 LOG.info("First audio from Soloist %.1fs after the speaker connected",
-                         time.monotonic() - t0)
-            self.last_pcm_at = time.monotonic()
+                         now - t0)
+            elif filling:
+                LOG.info("Audio from Soloist again after %.1fs", now - self.last_pcm_at)
+            filling = False
+            self.last_pcm_at = now
             stdin.write(s32le_to_s16le(data))
             await stdin.drain()
             sent += len(data)
-            # pace: never more than burst_bytes ahead of real time
-            ahead = (sent - self.burst_bytes) / IN_BYTES_PER_SEC - (time.monotonic() - t0)
-            if ahead > 0:
-                await asyncio.sleep(ahead)
+            t0 = await self._pace(sent, t0)
+
+    async def _pace(self, sent: int, t0: float) -> float:
+        """Keep within burst_bytes ahead of real time; returns the (maybe moved) origin."""
+        ahead = (sent - self.burst_bytes) / IN_BYTES_PER_SEC - (time.monotonic() - t0)
+        if ahead > 0:
+            await asyncio.sleep(ahead)
+        elif ahead < -MAX_LATE - self.burst_bytes / IN_BYTES_PER_SEC:
+            # behind schedule (a gap): forget the debt instead of bursting to catch up
+            t0 -= ahead + MAX_LATE + self.burst_bytes / IN_BYTES_PER_SEC
+        return t0
 
     async def _pump_mp3(self) -> None:
         assert self._proc is not None and self._proc.stdout is not None

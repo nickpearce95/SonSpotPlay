@@ -2,11 +2,13 @@ import asyncio
 import os
 import shutil
 import threading
+import time
 
 import pytest
 
 from sonspotplay.stream import (
     ICY_METAINT,
+    IN_BYTES_PER_SEC,
     LiveStream,
     Listener,
     drain_fifo,
@@ -150,3 +152,63 @@ def test_missing_fifo_starts_no_encoder(tmp_path, run, monkeypatch):
     with pytest.raises(OSError):
         run(live.start())
     assert spawned == [] and not live.running
+
+
+@pytest.mark.skipif(shutil.which("lame") is None, reason="lame not installed")
+def test_gap_in_audio_is_filled_with_silence_without_a_burst_after(tmp_path, run):
+    """Soloist buffering: the speaker keeps getting data at real time, then no catch-up burst."""
+    fifo = str(tmp_path / "pipe.pcm")
+    os.mkfifo(fifo)
+    second = bytes(IN_BYTES_PER_SEC)
+
+    async def go():
+        stream = LiveStream(fifo, "lame", 128, burst_seconds=0.5)
+        await stream.start()
+        listener = stream.add_listener(icy=False)
+        writer = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
+        got: list[tuple[float, int]] = []
+        total = 0
+
+        async def collect():
+            nonlocal total
+            async for chunk in listener.chunks():
+                total += len(chunk)
+                got.append((time.monotonic(), total))
+
+        task = asyncio.create_task(collect())
+        loop = asyncio.get_running_loop()
+        t0 = time.monotonic()
+
+        async def write(seconds):
+            for _ in range(int(seconds * 10)):
+                await loop.run_in_executor(None, _write_all, writer, second[: len(second) // 10])
+                await asyncio.sleep(0.1)
+
+        await write(1.0)           # real audio
+        await asyncio.sleep(3.0)   # Soloist buffering: nothing written
+        gap_start = time.monotonic()
+        mid_gap = [b for t, b in got if t0 + 1.5 < t < t0 + 3.5]
+        await write(1.5)           # audio again, at real time
+        await asyncio.sleep(0.5)
+        await stream.stop()
+        task.cancel()
+        os.close(writer)
+        return t0, got, mid_gap, gap_start
+
+    t0, got, mid_gap, _ = run(go())
+    # data kept arriving during the gap (silence), not a 3 s stall
+    assert len(mid_gap) >= 2 and mid_gap[-1] > mid_gap[0]
+    # no burst: 128 kbps is 16 kB/s; over any 1 s window allow 3x for encoder jitter
+    for i, (t, b) in enumerate(got):
+        later = [b2 for t2, b2 in got[i:] if t2 - t <= 1.0]
+        assert later[-1] - b < 48_000
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        try:
+            n = os.write(fd, view)
+            view = view[n:]
+        except BlockingIOError:
+            time.sleep(0.01)
