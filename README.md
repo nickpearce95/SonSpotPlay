@@ -235,6 +235,16 @@ Some mesh routers don't pass that search between access points. If the log says
 `Speaker search found nothing`, give the speaker a reserved address on the
 router and list it in `seed_hosts`. One is enough; two or three is safer.
 
+**SonosNet** (one Sonos product wired to the router, the rest meshing off it) works
+the same way. The wired product bridges SonosNet onto your network, so every
+speaker still gets an address from the router, answers the search and fetches the
+stream over plain HTTP, wherever it sits. Plug the box into the router or the same
+switch as the wired Sonos product. If speakers drop out or vanish from the Sonos
+app, the usual SonosNet causes apply (a second wired Sonos product causing a loop,
+or a router filtering multicast), and `seed_hosts` keeps the bridge working
+while you fix it. Turning SonosNet off in the Sonos app (Settings, Networks)
+needs no change here.
+
 ## Troubleshooting
 
 The bridge logs to three places:
@@ -282,8 +292,9 @@ who's listening, how much they've fetched, and when audio last arrived.
 - **Accepted risks for now** (hardening that needs a test on the real box):
   - The bridge and Soloist run as the same user, so a flaw in the bridge's web
     server would expose the API key and Spotify session.
-  - `cloudflared service install <token>` stores the tunnel token in a unit file
-    any local user can read.
+  - The tunnel token: current cloudflared (2026.12) keeps it in a root-only file
+    (`/etc/cloudflared/token`). Older releases put it in the unit file, which any
+    local user can read; check with `systemctl cat cloudflared`.
   - The systemd units could be sandboxed further (`systemd-analyze security`).
   - There is no software watchdog for a hung bridge, although it does exit, and
     get restarted, if one of its background tasks dies.
