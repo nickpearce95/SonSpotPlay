@@ -31,15 +31,20 @@ Spotify app ──Connect──▶ soloist ──PCM──▶ private PulseAudio
   stream and tells the room's coordinator to play `x-rincon-mp3radio://<box>:8097/...`.
 - **Pause / switch device**: the bridge stops the speaker (the pipe-sink never ends
   on its own).
-- **Someone picks another source in the Sonos app**: the bridge releases the
-  Spotify session. **Pause on the speaker**: Spotify is paused too.
+- **Someone picks another source in the Sonos app**, or adds the room to another
+  room's group: the bridge releases the Spotify session. **Pause on the speaker**:
+  Spotify is paused too.
 - **Volume** (`sync` mode): the Spotify slider and the Sonos volume follow each
   other. PulseAudio cancels Soloist's own attenuation exactly, so audio reaches the
   speaker at full resolution and the speaker does the turning down.
 - **Stereo pairs and groups**: the room's coordinator is looked up from the Sonos
-  topology, and re-checked every 5 minutes.
-- **Self-healing**: the stream restarts if the speaker drops it, the encoder dies,
-  or audio stalls (bounded, then it pauses Spotify and records the error).
+  topology, and re-checked every 30 seconds while playing (every 5 minutes when
+  idle, and at once if the speaker stops answering). If one speaker of a pair drops
+  out and the other takes over, the stream moves to it.
+- **Self-healing**: the stream restarts if the speaker drops it or comes back from
+  a reboot, the encoder dies, or audio stalls (at most 3 restarts in 2 minutes,
+  then it pauses Spotify and records the error). A speaker that refuses to start
+  is retried after 3, 6 and 9 seconds before Spotify is paused.
 
 Soloist builds **expire 90 days** after their build date. `soloist-update` keeps a
 fresh one installed. It checks daily, replaces the build when fewer than 21 days
@@ -270,8 +275,8 @@ What to look for:
 | Spotify drops the bridge | `Soloist connection closed after …`, `Soloist sign-in: NOT signed in`, `Spotify device change`, `Stopping: Spotify picked another device` |
 | Wi-Fi trouble | `Slow reply: … took 3.1s`, `Speakers answering again after N failed call(s)`, `restarted or reconnected (boot count …)`, `Sonos lists vanished speakers`, `Speaker … fell behind` |
 | Speaker moved address | `Speaker … changed IP`, `Speaker search found …` |
-| Someone took over the speaker | `Speaker state …, on another source (…)` and `switched to another source; releasing Spotify` |
-| Music stops on its own | `no audio from Soloist`, `Encoder: …`, `speaker stopped unexpectedly; restarting stream`, `too many restarts` |
+| Someone took over the speaker | `Speaker state …, on another source (…)` and `switched to another source; releasing Spotify`, or `Kitchen joined …'s group; releasing Spotify` |
+| Music stops on its own | `no audio from Soloist`, `Encoder: …`, `speaker stopped unexpectedly; restarting stream`, `speaker lost our stream`, `group coordinator moved to …`, `too many restarts`, `giving up starting the stream` |
 | Page controls do nothing | `Page control next from …: refused (Spotify hasn't picked the bridge)`, `Blocked /api/control/…` |
 
 While playing, the bridge also logs one `Streaming …` line every 5 minutes:
