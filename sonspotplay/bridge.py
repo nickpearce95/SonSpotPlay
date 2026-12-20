@@ -323,6 +323,13 @@ class Bridge:
             now = self.clock()
             coordinator = getattr(self.sonos, "coordinator", None)
             if self._played_on and coordinator is not None and coordinator.uuid != self._played_on:
+                if coordinator.room.casefold() != self.cfg.sonos.room.casefold():
+                    # the room joined another room's group: never take over that music
+                    LOG.info("%s joined %s's group; releasing Spotify",
+                             self.cfg.sonos.room, coordinator.room)
+                    await self.soloist.deactivate()
+                    await self._stop_stream(stop_speaker=False)
+                    return
                 # e.g. one speaker of a pair lost power and the other now leads the group
                 await self._restart(
                     f"group coordinator moved to {coordinator.room} {coordinator.host}")

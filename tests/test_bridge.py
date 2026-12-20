@@ -496,3 +496,20 @@ def test_repeated_poll_failures_look_for_the_coordinator_at_once(run):
             await bridge.poll_once()
         assert ("refresh",) in sonos.calls
     run(go())
+
+
+def test_room_joining_another_rooms_group_releases_instead_of_taking_it_over(run):
+    # someone adds the Kitchen to the living room's group in the Sonos app: the
+    # coordinator changes too, but restarting there would replace that room's music
+    async def go():
+        bridge, soloist, sonos, clock, _ = make()
+        await bridge.on_soloist_event(ev("playback_state", status="playing", is_active=True))
+        gen = bridge.generation
+        clock.t += GRACE_AFTER_COMMAND + 1
+        sonos.coordinator = Coordinator("10.0.0.7", "RINCON_BEAM", "Living Room")
+        sonos.state, sonos.uri = "PLAYING", "x-sonos-htastream:RINCON_BEAM:spdif"
+        await bridge.poll_once()
+        assert ("deactivate",) in soloist.calls
+        assert not bridge.streaming and bridge.generation == gen
+        assert not any(c[0] == "play_stream" for c in sonos.calls[1:])
+    run(go())
