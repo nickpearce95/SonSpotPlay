@@ -278,3 +278,25 @@ def test_report_redacts_secrets(tmp_path):
     text = report.read_text()
     assert "sk_live" not in text and "uuid-1234" not in text and "eyJh" not in text
     assert "[REDACTED API KEY]" in text and "[REDACTED HEALTH URL]" in text
+
+
+def test_soloist_cache_meets_soloist_minimum_and_lives_on_disk():
+    # Soloist exits with "--cache-size must be 0 (no limit) or >= 100" otherwise
+    import re
+    run = (TOOLS / "soloist-run").read_text()
+    default = int(re.search(r'SOLOIST_CACHE_MB:-(\d+)', run).group(1))
+    assert default >= 100
+    assert "/run/" not in re.search(r'^CACHE_DIR=.*$', run, re.M).group(0)
+    unit = (TOOLS.parent / "deploy/systemd/soloist.service").read_text()
+    assert "CacheDirectory=sonspotplay" in unit
+
+
+def test_start_limit_settings_are_in_the_unit_section():
+    # systemd ignores StartLimitIntervalSec under [Service] (and logs a warning)
+    for unit in (TOOLS.parent / "deploy").rglob("*.service"):
+        section = None
+        for line in unit.read_text().splitlines():
+            if line.startswith("["):
+                section = line
+            elif line.startswith("StartLimit"):
+                assert section == "[Unit]", unit.name

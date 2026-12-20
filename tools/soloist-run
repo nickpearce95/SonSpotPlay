@@ -9,8 +9,14 @@ CONF=/etc/sonspotplay/sonspotplay.toml
 KEY_FILE="${CREDENTIALS_DIRECTORY:-/etc/sonspotplay}/soloist-api-key"
 BIN=/opt/soloist/current/soloist
 DATA_DIR=/var/lib/sonspotplay/soloist
-CACHE_DIR=/run/sonspotplay/soloist-cache
-CACHE_MB="${SOLOIST_CACHE_MB:-64}"
+# audio cache on disk (CacheDirectory= in soloist.service): /run is a small tmpfs
+CACHE_DIR="${CACHE_DIRECTORY:-/var/cache/sonspotplay}/soloist"
+# Soloist refuses anything between 1 and 99 ("0 (no limit) or >= 100")
+CACHE_MB="${SOLOIST_CACHE_MB:-100}"
+if [ "$CACHE_MB" -lt 100 ] 2>/dev/null; then
+    echo "soloist-run: SOLOIST_CACHE_MB=$CACHE_MB is below Soloist's minimum, using 100" >&2
+    CACHE_MB=100
+fi
 
 # device name from [bridge] device_name in the config (falls back to a default)
 NAME=$(python3 - "$CONF" <<'PY'

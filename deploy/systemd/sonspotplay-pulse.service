@@ -1,6 +1,8 @@
 [Unit]
 Description=SonSpotPlay private PulseAudio (audio capture for Soloist)
 After=systemd-tmpfiles-setup.service
+# keep retrying forever: an unattended box must recover on its own
+StartLimitIntervalSec=0
 
 [Service]
 User=sonspotplay
@@ -17,7 +19,6 @@ Restart=always
 RestartSec=3
 RestartSteps=6
 RestartMaxDelaySec=2min
-StartLimitIntervalSec=0
 MemoryMax=96M
 NoNewPrivileges=yes
 ProtectSystem=strict

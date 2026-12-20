@@ -28,6 +28,9 @@ PrivateTmp=yes
 ReadWritePaths=/var/lib/sonspotplay /run/sonspotplay
 StateDirectory=sonspotplay
 StateDirectoryMode=0750
+# Soloist's audio cache (at least 100 MB, so it can't live in the small /run tmpfs)
+CacheDirectory=sonspotplay
+CacheDirectoryMode=0750
 
 [Install]
 WantedBy=multi-user.target
