@@ -41,6 +41,13 @@ def lan_ip(host: str | None) -> str | None:
         return None
     return str(ip)
 
+def host_of(url: str) -> str | None:
+    """The LAN IP in a speaker URL, or None (malformed URLs included: "http://[x")."""
+    try:
+        return lan_ip(urlparse(url).hostname)
+    except ValueError:
+        return None
+
 AVT = ("/MediaRenderer/AVTransport/Control", "urn:schemas-upnp-org:service:AVTransport:1")
 GRC = (
     "/MediaRenderer/GroupRenderingControl/Control",
@@ -150,7 +157,7 @@ def find_coordinator(zone_group_state_xml: str, room: str) -> Coordinator | None
         coord_uuid = group.get("Coordinator", "")
         for member in members:
             if member.get("UUID") == coord_uuid:
-                host = lan_ip(urlparse(member.get("Location", "")).hostname)
+                host = host_of(member.get("Location", ""))
                 if host:
                     return Coordinator(host=host, uuid=coord_uuid, room=member.get("ZoneName", ""))
     return None
@@ -195,7 +202,7 @@ def household(zone_group_state_xml: str) -> tuple[dict[str, Speaker], list[str]]
             speakers[uuid] = Speaker(
                 uuid=uuid,
                 room=member.get("ZoneName", "?"),
-                host=lan_ip(urlparse(member.get("Location", "")).hostname) or "?",
+                host=host_of(member.get("Location", "")) or "?",
                 group=group.get("ID", ""),
                 coordinator=uuid == coord,
                 hidden=member.get("Invisible") == "1" or member.tag == "Satellite",
@@ -240,7 +247,7 @@ def parse_ssdp_response(data: bytes) -> str | None:
             headers[key.strip().lower()] = value.strip()
     if headers.get("st", "").lower() != SONOS_ST.lower():
         return None
-    return lan_ip(urlparse(headers.get("location", "")).hostname)
+    return host_of(headers.get("location", ""))
 
 
 class _SsdpCollector(asyncio.DatagramProtocol):
@@ -292,7 +299,7 @@ async def discover_speakers(timeout: float = 2.0) -> list[str]:
 def topology_hosts(zone_group_state_xml: str) -> list[str]:
     """Every speaker IP in the household's topology (to fall back on if one moves)."""
     root = ET.fromstring(zone_group_state_xml)
-    hosts = (lan_ip(urlparse(m.get("Location", "")).hostname)
+    hosts = (host_of(m.get("Location", ""))
              for m in root.iter("ZoneGroupMember"))
     return list(dict.fromkeys(h for h in hosts if h))
 

@@ -327,3 +327,20 @@ def test_unreadable_speaker_reply_becomes_sonos_error():
             await runner.cleanup()
 
     asyncio.run(go())
+
+
+def test_malformed_speaker_urls_are_ignored_not_raised():
+    from sonspotplay import sonos
+    # found by fuzzing: urlparse("http://[x").hostname raises ValueError, which used
+    # to escape the poll loop and restart the bridge
+    bad = "http://[192.168.1.20:1400/x"
+    assert sonos.parse_ssdp_response(
+        b"HTTP/1.1 200 OK\r\nLOCATION: " + bad.encode()
+        + b"\r\nST: urn:schemas-upnp-org:device:ZonePlayer:1\r\n\r\n") is None
+    state = ('<ZoneGroupState><ZoneGroups><ZoneGroup Coordinator="A" ID="g">'
+             f'<ZoneGroupMember UUID="A" Location="{bad}" ZoneName="Kitchen"/>'
+             '</ZoneGroup></ZoneGroups></ZoneGroupState>')
+    assert sonos.topology_hosts(state) == []
+    assert sonos.find_coordinator(state, "Kitchen") is None
+    speakers, _ = sonos.household(state)
+    assert speakers["A"].host == "?"
