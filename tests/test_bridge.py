@@ -441,3 +441,58 @@ def test_pressing_play_again_starts_with_fresh_attempts(run, monkeypatch):
         await bridge.on_soloist_event(ev("playback_state", status="paused", is_active=True))
         assert bridge._start_failures == 0
     run(go())
+
+
+def test_group_coordinator_moving_restarts_the_stream_instead_of_releasing(run):
+    # stereo pair: the left speaker loses power and the right one becomes the group
+    # coordinator; it isn't playing our stream, but nobody picked another source
+    async def go():
+        bridge, soloist, sonos, clock, _ = make()
+        await bridge.on_soloist_event(ev("playback_state", status="playing", is_active=True))
+        assert bridge.streaming
+        gen = bridge.generation
+        clock.t += GRACE_AFTER_COMMAND + 1
+        sonos.coordinator = Coordinator("10.0.0.3", "RINCON_Y", "Kitchen")
+        sonos.state, sonos.uri = "STOPPED", ""
+        await bridge.poll_once()
+        assert ("deactivate",) not in soloist.calls
+        assert bridge.streaming and bridge.generation == gen + 1
+        assert sonos.calls[-1][0] == "play_stream"
+    run(go())
+
+
+def test_speaker_with_no_source_after_reboot_restarts(run):
+    async def go():
+        bridge, soloist, sonos, clock, _ = make()
+        await bridge.on_soloist_event(ev("playback_state", status="playing", is_active=True))
+        clock.t += GRACE_AFTER_COMMAND + 1
+        sonos.state, sonos.uri = "STOPPED", ""
+        await bridge.poll_once()
+        assert ("deactivate",) not in soloist.calls and bridge.streaming
+    run(go())
+
+
+def test_user_picking_another_source_still_releases_spotify(run):
+    async def go():
+        bridge, soloist, sonos, clock, _ = make()
+        await bridge.on_soloist_event(ev("playback_state", status="playing", is_active=True))
+        clock.t += GRACE_AFTER_COMMAND + 1
+        sonos.state, sonos.uri = "PLAYING", "x-sonosapi-stream:s1234?sid=254"
+        await bridge.poll_once()
+        assert ("deactivate",) in soloist.calls and not bridge.streaming
+    run(go())
+
+
+def test_repeated_poll_failures_look_for_the_coordinator_at_once(run):
+    async def go():
+        bridge, soloist, sonos, clock, _ = make()
+        await bridge.on_soloist_event(ev("playback_state", status="playing", is_active=True))
+        clock.t += GRACE_AFTER_COMMAND + 1
+
+        async def gone():
+            raise SonosError("timed out")
+        sonos.transport = gone
+        for _ in range(3):
+            await bridge.poll_once()
+        assert ("refresh",) in sonos.calls
+    run(go())

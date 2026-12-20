@@ -37,6 +37,7 @@ STREAM_STATES = ("playing", "buffering")
 GRACE_AFTER_COMMAND = 8.0  # seconds to ignore speaker state right after we start/stop it
 VOLUME_GRACE = 2.5  # seconds to ignore speaker volume read-back after we set it
 MAX_RESTARTS = 3
+POLL_FAILURES_BEFORE_SEARCH = 3
 RETRY_STEP = 3.0  # seconds; failed starts retry after 3, 6, 9 s
 RESTART_WINDOW = 120.0
 TOPOLOGY_REFRESH = 300.0
@@ -107,6 +108,8 @@ class Bridge:
         self._restarts: deque[float] = deque()
         self._start_failures = 0
         self._retry_task: asyncio.Task | None = None
+        self._played_on: str | None = None  # uuid of the coordinator we started on
+        self._poll_failures = 0
         self._compensation: float | None = None
         self.play_requested_at: float | None = None
         self._last_transport: tuple[str, bool] | None = None
@@ -266,6 +269,8 @@ class Bridge:
         self._grace_until = self.clock() + GRACE_AFTER_COMMAND
         self._start_failures = 0
         self._last_transport = None
+        self._played_on = self._coordinator_uuid()
+        self._poll_failures = 0
         LOG.info("Playing on %s via %s", self.cfg.sonos.room, self.stream_url())
 
     async def _adopt_speaker_volume(self) -> None:
@@ -316,11 +321,26 @@ class Bridge:
             if not self.streaming:
                 return
             now = self.clock()
+            coordinator = getattr(self.sonos, "coordinator", None)
+            if self._played_on and coordinator is not None and coordinator.uuid != self._played_on:
+                # e.g. one speaker of a pair lost power and the other now leads the group
+                await self._restart(
+                    f"group coordinator moved to {coordinator.room} {coordinator.host}")
+                return
             try:
                 state, uri = await self.sonos.transport()
             except SonosError as err:
                 self._error(f"poll failed: {err}")
+                self._poll_failures += 1
+                if self._poll_failures >= POLL_FAILURES_BEFORE_SEARCH:
+                    # don't wait for the regular topology refresh to find a new coordinator
+                    self._poll_failures = 0
+                    try:
+                        await self.sonos.refresh_coordinator()
+                    except SonosError as err2:
+                        self._error(f"speaker check failed: {err2}")
                 return
+            self._poll_failures = 0
             ours = f"/stream/{self.generation}.mp3" in uri
             if (state, ours) != self._last_transport:
                 LOG.info(
@@ -329,6 +349,10 @@ class Bridge:
                 )
                 self._last_transport = (state, ours)
             if now >= self._grace_until:
+                if not ours and not uri:
+                    # nothing loaded at all (a speaker back from a reboot): not a user choice
+                    await self._restart("speaker lost our stream")
+                    return
                 if not ours:
                     LOG.info("Speaker switched to another source (%s); releasing Spotify", uri[:60])
                     await self.soloist.deactivate()
@@ -399,6 +423,10 @@ class Bridge:
             "Streaming %d: listeners %s; last audio %s; restarts in last %s: %d",
             self.generation, listeners, last_pcm, duration(RESTART_WINDOW), len(self._restarts),
         )
+
+    def _coordinator_uuid(self) -> str | None:
+        coordinator = getattr(self.sonos, "coordinator", None)
+        return getattr(coordinator, "uuid", None)
 
     def _who(self, host: str) -> str:
         finder = getattr(self.sonos, "room_for_host", None)
